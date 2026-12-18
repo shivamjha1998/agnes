@@ -1,0 +1,52 @@
+# Agnes's settings. Her memory is not here: it lives in the database, and nothing
+# on this page can lose it. Changing models is an edit to [models.chat] and a redeploy.
+
+[server]
+port = 8787 # Agnes's API and web page. (8000 belongs to the qwen vLLM server and is left alone.)
+# Devices signed in to the same Tailscale account as this machine get in without the
+# API key. Remove this line to require the key everywhere.
+tailscale_socket = "/var/run/tailscale/tailscaled.sock"
+
+# --- Models -------------------------------------------------------------------
+# The code asks for a ROLE. This section says which model plays it.
+
+[models.chat]
+base_url = "http://127.0.0.1:11434/v1" # Agnes's own Ollama server
+model = "huihui_ai/Qwen3.8-abliterated:27b"
+# Qwen's chat format puts an empty "thinking" block in front of each of her earlier
+# replies, and with a few of those in view the model starts ending replies in the
+# middle of a sentence (measured: about one long reply in eight; none in 24 with the
+# conversation given as a transcript instead).
+history = "transcript"
+# A second line of defence: if a reply still stops mid-sentence, Agnes hands the
+# unfinished text back and the model carries on from that exact point.
+continue_cut_replies = true
+
+# Sent with every request. Model-specific quirks belong here, not in code.
+[models.chat.params]
+temperature = 0.7
+max_tokens = 1024
+reasoning_effort = "none" # this model thinks for 10-20 s before answering unless told not to
+
+# The model that reads conversations and pulls out facts about you. Anything not
+# set here is inherited from chat, so by default it's the same model, run colder.
+[models.memory.params]
+temperature = 0
+max_tokens = 500
+
+# --- Sharing the machine --------------------------------------------------------
+# Agnes's model is loaded only while the other model server is not being used.
+
+[power]
+enabled = true
+ollama_url = "http://127.0.0.1:11434"
+watch_metrics_url = "http://127.0.0.1:8000/metrics" # the qwen vLLM server
+idle_seconds = 120 # qwen must be quiet this long before Agnes's model is loaded again
+
+# --- The internet ----------------------------------------------------------------
+# Agnes can search the web and read pages, through her own search engine on this
+# machine. Searches and page visits do leave the machine; nothing else she does will.
+
+[web]
+enabled = true
+searxng_url = "http://127.0.0.1:8888"

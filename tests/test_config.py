@@ -1,0 +1,119 @@
+import pytest
+
+from agnes.config import load_config
+
+TOML = """
+[server]
+port = 9999
+allow = ["127.0.0.0/8"]
+
+[models.chat]
+base_url = "http://box:11434/v1/"
+model = "big-model"
+api_key_env = "CHAT_KEY"
+
+[models.chat.params]
+temperature = 0.7
+max_tokens = 1024
+
+[models.memory.params]
+temperature = 0
+
+[power]
+enabled = true
+idle_seconds = 30
+"""
+
+
+def write(tmp_path, text=TOML):
+    (tmp_path / "persona.md").write_text("You are Agnes.\n")
+    path = tmp_path / "agnes.toml"
+    path.write_text(text)
+    return path
+
+
+def test_reads_models_server_and_power(tmp_path):
+    cfg = load_config(write(tmp_path), env={})
+    assert cfg.model("chat").model == "big-model"
+    assert cfg.model("chat").base_url == "http://box:11434/v1"  # trailing slash trimmed
+    assert cfg.server.port == 9999
+    assert [str(n) for n in cfg.server.networks()] == ["127.0.0.0/8"]
+    assert cfg.power.enabled is True
+    assert cfg.power.idle_seconds == 30
+    assert cfg.power.poll_seconds == 3  # untouched settings keep their defaults
+    assert cfg.persona == "You are Agnes."
+
+
+def test_other_roles_inherit_from_chat_and_overlay_their_params(tmp_path):
+    memory = load_config(write(tmp_path), env={}).model("memory")
+    assert memory.model == "big-model"
+    assert memory.base_url == "http://box:11434/v1"
+    assert memory.params == {"temperature": 0, "max_tokens": 1024}
+
+
+def test_a_role_that_is_not_configured_is_the_chat_model(tmp_path):
+    cfg = load_config(write(tmp_path), env={})
+    assert cfg.model("anything") is cfg.model("chat")
+
+
+def test_secrets_and_paths_come_from_the_environment(tmp_path):
+    env = {"CHAT_KEY": "model-secret", "AGNES_API_KEY": "client-secret", "AGNES_DATA": "/data"}
+    cfg = load_config(write(tmp_path), env=env)
+    assert cfg.model("chat").api_key == "model-secret"
+    assert cfg.model("memory").api_key == "model-secret"
+    assert cfg.api_key == "client-secret"
+    assert str(cfg.data_dir) == "/data"
+
+
+def test_no_keys_when_the_environment_has_none(tmp_path):
+    cfg = load_config(write(tmp_path), env={})
+    assert cfg.model("chat").api_key is None
+    assert cfg.api_key is None
+
+
+def test_a_misspelt_setting_is_an_error_not_a_silent_default(tmp_path):
+    with pytest.raises(ValueError, match="idle_secs"):
+        load_config(write(tmp_path, TOML.replace("idle_seconds", "idle_secs")), env={})
+
+
+def test_chat_model_is_required(tmp_path):
+    with pytest.raises(ValueError, match="models.chat"):
+        load_config(write(tmp_path, "[server]\nport = 1\n"), env={})
+
+
+def test_the_shipped_config_loads():
+    cfg = load_config("agnes.toml", env={})
+    assert cfg.server.port != 8000  # 8000 belongs to the other model server
+    assert cfg.model("chat").params["reasoning_effort"] == "none"
+    assert cfg.persona.startswith("You are Agnes")
+
+
+def test_agnes_is_a_companion_and_the_word_butler_appears_nowhere_in_her_persona():
+    persona = load_config("agnes.toml", env={}).persona.lower()
+    assert "companion" in persona
+    # Even "never call yourself a butler" would plant the word, so it is simply absent.
+    assert "butler" not in persona
+
+
+def test_web_access_is_off_unless_asked_for_and_on_in_the_shipped_config(tmp_path):
+    assert load_config(write(tmp_path), env={}).web.enabled is False
+    shipped = load_config("agnes.toml", env={}).web
+    assert shipped.enabled is True
+    assert shipped.searxng_url.startswith("http://127.0.0.1")  # her own search engine, on this machine
+
+
+def test_finishing_cut_replies_is_a_per_model_choice(tmp_path):
+    assert load_config(write(tmp_path), env={}).model("chat").continue_cut_replies is False
+    on = load_config(write(tmp_path, TOML.replace('model = "big-model"', 'model = "big-model"\ncontinue_cut_replies = true')), env={})
+    assert on.model("chat").continue_cut_replies is True
+    assert on.model("memory").continue_cut_replies is True  # inherited, like everything else
+    assert load_config("agnes.toml", env={}).model("chat").continue_cut_replies is True
+
+
+def test_how_history_is_shown_is_a_per_model_choice_and_typos_are_caught(tmp_path):
+    assert load_config(write(tmp_path), env={}).model("chat").history == "turns"
+    as_text = TOML.replace('model = "big-model"', 'model = "big-model"\nhistory = "transcript"')
+    assert load_config(write(tmp_path, as_text), env={}).model("chat").history == "transcript"
+    with pytest.raises(ValueError, match="history"):
+        load_config(write(tmp_path, as_text.replace("transcript", "transcrpt")), env={})
+    assert load_config("agnes.toml", env={}).model("chat").history == "transcript"

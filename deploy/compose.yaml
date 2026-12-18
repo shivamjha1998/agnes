@@ -1,0 +1,58 @@
+name: agnes
+
+services:
+  # Agnes's own model server. Nothing to do with the qwen vLLM container on :8000.
+  ollama:
+    image: ollama/ollama:0.40.18
+    container_name: agnes-ollama
+    restart: unless-stopped
+    gpus: all
+    ports:
+      - "127.0.0.1:11434:11434" # this machine only: the outside world talks to Agnes, never to the model
+    volumes:
+      - ollama:/root/.ollama
+    environment:
+      OLLAMA_KEEP_ALIVE: "-1" # never unload on a timer; Agnes's governor decides
+      OLLAMA_CONTEXT_LENGTH: "32768" # room for the conversation plus pages she reads from the web
+      OLLAMA_NUM_PARALLEL: "1"
+
+  # Agnes's own search engine, for looking things up on the internet.
+  searxng:
+    image: searxng/searxng:2026.11.23-a7163d091
+    container_name: agnes-searxng
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8888:8080" # this machine only
+    env_file: ../../agnes-data/searxng.env # holds SEARXNG_SECRET
+    volumes:
+      - ./searxng:/etc/searxng:ro
+
+  # Agnes herself: the API, her memory, and the governor that powers the model on and off.
+  agnes:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: agnes-core
+    restart: unless-stopped
+    network_mode: host # reaches ollama and the qwen metrics on 127.0.0.1, and sees real client addresses
+    user: "1000:1000" # so the database file on the host belongs to you, not root
+    env_file: ../../agnes-data/agnes.env # holds AGNES_API_KEY
+    environment:
+      AGNES_CONFIG: /app/agnes.toml
+      AGNES_PERSONA: /app/persona.md
+      AGNES_DATA: /data
+    volumes:
+      - ../agnes.toml:/app/agnes.toml:ro
+      - ../persona.md:/app/persona.md:ro
+      # Her memory lives in ~/agnes-data, outside the code directory, so a deploy
+      # can never touch it. Back up that one directory and you have backed up Agnes.
+      - ../../agnes-data:/data
+      - /etc/localtime:/etc/localtime:ro
+      # To ask Tailscale which account a connecting device belongs to. The directory,
+      # not the socket file: the socket is recreated whenever Tailscale restarts.
+      - /var/run/tailscale:/var/run/tailscale:ro
+    depends_on:
+      - ollama
+
+volumes:
+  ollama:

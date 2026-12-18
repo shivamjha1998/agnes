@@ -1,0 +1,17 @@
+# Agnes's private search engine. It asks the public search engines on her behalf,
+# so no single one of them sees a search history, and no account or API key is needed.
+use_default_settings:
+  engines:
+    remove:
+      - ahmia # needs Tor
+      - wikipedia # these two ask for the operator's contact address before they will answer;
+      - wikidata # Wikipedia pages still turn up through the other engines
+
+server:
+  limiter: false # its only client is Agnes, on this machine
+  image_proxy: false
+
+search:
+  formats:
+    - html
+    - json # the format Agnes reads
