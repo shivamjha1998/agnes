@@ -2,6 +2,7 @@
 
     agnes                      chat
     agnes -c                   chat, picking up the most recent conversation
+    agnes -i                   chat incognito: nothing is saved, and she learns nothing from it
     agnes "what's the plan?"   ask one thing and exit
     agnes /status              run one command and exit (see /help)
 """
@@ -21,16 +22,20 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .backup import KEEP_DAILY, KEEP_MONTHLY, BackupError, Snapshot, check, keep, prune, snapshots, summary
+
 CONFIG_PATH = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "agnes" / "client.toml"
 
 HELP = """\
 /new              start a fresh conversation
+/incognito        start one that is not saved, and that she learns nothing from
 /list             recent conversations
 /open ID          continue one of them
 /facts            what Agnes knows about you
 /remember TEXT    tell her a fact directly
 /forget ID        delete a fact
 /status           is she awake, and why
+/backup           save a copy of her memory on this machine
 /wake  /sleep     keep her model loaded / unloaded regardless of the other model
 /auto             go back to yielding to the other model automatically
 /quit             leave (Ctrl-D works too)"""
@@ -62,6 +67,14 @@ def load_settings() -> tuple[str, str]:
     return url.rstrip("/"), key
 
 
+def backup_dir() -> Path:
+    """Where this machine keeps its copies of her memory: environment, client config, or ~/agnes-backups."""
+    chosen = os.environ.get("AGNES_BACKUP_DIR")
+    if not chosen and CONFIG_PATH.exists():
+        chosen = tomllib.loads(CONFIG_PATH.read_text()).get("backup_dir")
+    return Path(chosen).expanduser() if chosen else Path.home() / "agnes-backups"
+
+
 def describe(status: dict) -> str:
     """One line saying whether Agnes can talk right now, and if not, why."""
     state, mode = status.get("state"), status.get("mode")
@@ -84,6 +97,32 @@ def describe(status: dict) -> str:
     return "asleep"
 
 
+def describe_backups(server: dict | None, here: list[Snapshot], tz: tzinfo | None = None) -> str:
+    """One line saying how recently her memory was copied, on the server and on this machine.
+
+    ``server`` is the status the server gave for its own snapshots, None when it
+    takes none. ``here`` is this machine's snapshots, newest first.
+    """
+    if server is None:
+        there = "not on the server (switched off there)"
+    elif server["error"]:
+        last = f"; the last good one is from {when(server['last'], tz)}" if server["last"] else ""
+        there = f"FAILING on the server ({server['error']}{last})"
+    elif server["last"]:
+        there = f"on the server {when(server['last'], tz)} ({server['kept']} kept)"
+    else:
+        there = "not on the server yet"
+    if here:
+        mine = f"on this machine {when(here[0].taken_at.isoformat(), tz)} ({len(here)} kept)"
+    else:
+        mine = "not on this machine (/backup makes a copy)"
+    return f"memory backed up: {there} · {mine}"
+
+
+def size(count: int) -> str:
+    return f"{count / 1_000_000:.1f} MB" if count >= 1_000_000 else f"{max(1, round(count / 1000))} kB"
+
+
 class Api:
     def __init__(self, url: str, key: str):
         self.http = httpx.Client(
@@ -92,23 +131,40 @@ class Api:
             timeout=httpx.Timeout(300, connect=10),
         )
 
-    def call(self, method: str, path: str, **kwargs):
+    def _send(self, method: str, path: str, **kwargs) -> httpx.Response:
         try:
             response = self.http.request(method, path, **kwargs)
         except httpx.HTTPError as exc:
             raise ApiError(f"Can't reach Agnes at {self.http.base_url} ({exc.__class__.__name__}).") from exc
         if response.status_code >= 400:
             raise ApiError(_error_text(response.status_code, response.text))
-        return response.json()
+        return response
 
-    def chat(self, message: str, conversation_id: str | None) -> Iterator[dict]:
-        body = {"message": message, "conversation_id": conversation_id}
+    def call(self, method: str, path: str, **kwargs):
+        return self._send(method, path, **kwargs).json()
+
+    def fetch(self, path: str) -> bytes:
+        return self._send("GET", path).content
+
+    def chat(self, message: str, conversation_id: str | None, unsaved: list[dict] | None = None) -> Iterator[dict]:
+        """The events of one reply.
+
+        ``unsaved`` makes it incognito: it is the conversation so far, which the server
+        answers from and does not keep. An empty list is an incognito conversation
+        that is just starting; None is an ordinary, stored one.
+        """
+        if unsaved is None:
+            path, body = "/v1/chat", {"message": message, "conversation_id": conversation_id}
+        else:
+            path, body = "/v1/chat/incognito", {"message": message, "history": unsaved}
         try:
-            with self.http.stream("POST", "/v1/chat", json=body) as response:
+            with self.http.stream("POST", path, json=body) as response:
                 if response.status_code != 200:
                     text = response.read().decode("utf-8", "replace")
                     if response.status_code == 503:
                         raise Asleep(json.loads(text)["detail"])
+                    if response.status_code in (404, 405) and unsaved is not None:
+                        raise ApiError("This Agnes is too old to chat incognito. Nothing was saved.")
                     raise ApiError(_error_text(response.status_code, text))
                 for line in response.iter_lines():
                     if line.startswith("data: "):
@@ -141,6 +197,9 @@ class Terminal:
     def __init__(self, api: Api, color: bool):
         self.api = api
         self.conversation_id: str | None = None
+        # An incognito conversation so far. It exists nowhere but here, and is gone
+        # when it is left. None outside incognito.
+        self.unsaved: list[dict] | None = None
         self.color = color
 
     def tint(self, text: str, code: str) -> str:
@@ -171,11 +230,17 @@ class Terminal:
 
     def _stream(self, text: str) -> None:
         started = False
+        said: list[str] = []
+        asked_at = None  # incognito: when the server took the message, once it has
         try:
-            for event in self.api.chat(text, self.conversation_id):
+            for event in self.api.chat(text, self.conversation_id, self.unsaved):
                 if event["type"] == "start":
-                    self.conversation_id = event["conversation_id"]
+                    if self.unsaved is None:
+                        self.conversation_id = event["conversation_id"]
+                    else:
+                        asked_at = event["created_at"]
                 elif event["type"] == "delta":
+                    said.append(event["text"])
                     piece = event["text"] if started else event["text"].lstrip("\n")
                     if not piece:
                         continue
@@ -196,6 +261,11 @@ class Terminal:
             print()
             self.note("(stopped)")
             return
+        finally:
+            if asked_at:
+                self.unsaved.append({"role": "user", "content": text, "created_at": asked_at})
+                if reply := "".join(said).strip():
+                    self.unsaved.append({"role": "assistant", "content": reply})
         if started:
             print()
 
@@ -210,15 +280,17 @@ class Terminal:
         if name == "/help":
             print(HELP)
         elif name == "/new":
-            self.conversation_id = None
+            self.conversation_id, self.unsaved = None, None
             self.note("New conversation.")
+        elif name == "/incognito":
+            self.go_incognito()
         elif name == "/list":
             for c in self.api.call("GET", "/v1/conversations"):
                 marker = "*" if c["id"] == self.conversation_id else " "
                 print(f"{marker} {c['id']}  {when(c['updated_at'])}  {c['messages']:>3} msgs  {c['title'] or ''}")
         elif name == "/open" and rest:
             conversation = self.api.call("GET", f"/v1/conversations/{rest}")
-            self.conversation_id = conversation["id"]
+            self.conversation_id, self.unsaved = conversation["id"], None
             self.show_tail(conversation)
         elif name == "/facts":
             facts = self.api.call("GET", "/v1/facts")
@@ -234,6 +306,8 @@ class Terminal:
             self.note(f"Forgot #{rest}.")
         elif name == "/status":
             self.show_status(self.api.call("GET", "/v1/status"))
+        elif name == "/backup":
+            self.backup()
         elif name in ("/wake", "/sleep", "/auto"):
             mode = {"/wake": "on", "/sleep": "off", "/auto": "auto"}[name]
             self.api.call("POST", "/v1/power", json={"mode": mode})
@@ -243,10 +317,26 @@ class Terminal:
             self.note("Didn't understand that. /help lists the commands.")
         return True
 
+    def go_incognito(self) -> None:
+        self.conversation_id, self.unsaved = None, []
+        self.note("Incognito. This conversation isn't saved, and Agnes learns nothing from it. /new goes back to normal.")
+
     def show_status(self, status: dict) -> None:
         print(f"Agnes is {describe(status)}.")
         waiting = f", {status['undigested']} message(s) still to learn from" if status["undigested"] else ""
         self.note(f"model {status['model']} · knows {status['facts']} fact(s) about you{waiting}")
+        self.note(describe_backups(status.get("backup"), [s for s in snapshots(backup_dir()) if not s.label]))
+
+    def backup(self) -> None:
+        directory = backup_dir()
+        try:
+            snapshot = keep(self.api.fetch("/v1/backup"), directory)
+            prune(directory, KEEP_DAILY, KEEP_MONTHLY)
+            kept = len(snapshots(directory))
+        except OSError as exc:
+            raise BackupError(f"Could not keep the copy in {directory} ({exc}).") from exc
+        print(f"Saved a copy of Agnes's memory to {snapshot.path}")
+        self.note(f"{summary(check(snapshot.path))}, {size(snapshot.path.stat().st_size)} · {kept} kept in {directory}")
 
     def show_tail(self, conversation: dict, count: int = 4) -> None:
         self.note(f"Continuing: {conversation['title'] or conversation['id']}")
@@ -256,12 +346,17 @@ class Terminal:
 
     # --- the loop ---------------------------------------------------------------
 
+    def run(self, line: str) -> bool:
+        """Send a message or run a /command. Returns False when it's time to leave."""
+        if line.startswith("/"):
+            return self.command(line)
+        self.say(line)
+        return True
+
     def handle(self, line: str) -> bool:
         try:
-            if line.startswith("/"):
-                return self.command(line)
-            self.say(line)
-        except ApiError as exc:
+            return self.run(line)
+        except (ApiError, BackupError) as exc:
             self.note(str(exc))
         return True
 
@@ -272,7 +367,7 @@ class Terminal:
             pass
         while True:
             try:
-                line = input(self.tint("you>   ", "1")).strip()
+                line = input(self.tint("you>   " if self.unsaved is None else "you (incognito)> ", "1")).strip()
             except EOFError:
                 print()
                 return
@@ -287,8 +382,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="agnes", description="Talk to Agnes.", epilog=HELP,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("words", nargs="*", help="a message or /command to send; leave empty to chat")
-    parser.add_argument("-c", "--continue", dest="resume", action="store_true",
-                        help="pick up the most recent conversation")
+    how = parser.add_mutually_exclusive_group()
+    how.add_argument("-c", "--continue", dest="resume", action="store_true",
+                     help="pick up the most recent conversation")
+    how.add_argument("-i", "--incognito", action="store_true",
+                     help="chat without the conversation being saved or learned from")
     args = parser.parse_args()
 
     terminal = Terminal(Api(*load_settings()), color=sys.stdout.isatty())
@@ -300,13 +398,18 @@ def main() -> None:
                 terminal.conversation_id = conversation["id"]
                 if not args.words:
                     terminal.show_tail(conversation)
+        if args.incognito and args.words:
+            terminal.unsaved = []
         if args.words:
-            terminal.handle(" ".join(args.words))
+            # Not handle(): run on a schedule, a failure has to show in the exit status.
+            terminal.run(" ".join(args.words))
             return
         terminal.show_status(terminal.api.call("GET", "/v1/status"))
-    except ApiError as exc:
+    except (ApiError, BackupError) as exc:
         sys.exit(str(exc))
     terminal.note("/help for commands.")
+    if args.incognito:
+        terminal.go_incognito()
     terminal.loop()
 
 

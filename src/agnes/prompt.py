@@ -43,6 +43,16 @@ WEB_NOTE = (
 )
 
 
+INCOGNITO_NOTE = (
+    "## This conversation is off the record\n"
+    "They have switched to incognito for this conversation. Nothing said in it is kept: "
+    "once it ends you will not remember it, and you learn nothing new about them from it. "
+    "You still know everything listed above. Talk as you always do, but don't promise to "
+    "remember anything from this conversation. If they ask you to remember something, "
+    "tell them to say it again outside incognito."
+)
+
+
 def estimate_tokens(text: str) -> int:
     """A rough token count: about 4 Latin characters per token, 1 per CJK character."""
     cjk = len(_CJK_CHAR.findall(text))
@@ -94,7 +104,9 @@ def pick_facts(facts: list[dict], query: str, limit: int) -> list[dict]:
     return sorted((fact for fact, _ in best), key=lambda fact: fact["id"])
 
 
-def system_prompt(persona: str, facts: list[dict], total_facts: int, web: bool = False) -> str:
+def system_prompt(
+    persona: str, facts: list[dict], total_facts: int, web: bool = False, incognito: bool = False
+) -> str:
     if facts:
         known = "\n".join(f"- {fact['text']}" for fact in facts)
         note = (
@@ -114,6 +126,8 @@ def system_prompt(persona: str, facts: list[dict], total_facts: int, web: bool =
     sections = [persona, memory, STAMP_NOTE]
     if web:
         sections.append(WEB_NOTE)
+    if incognito:
+        sections.append(INCOGNITO_NOTE)
     return "\n\n".join(sections)
 
 
@@ -172,6 +186,7 @@ def build_messages(
     tz: tzinfo | None = None,
     web: bool = False,
     transcript: bool = False,
+    incognito: bool = False,
 ) -> list[Message]:
     """The full message list for the model: system prompt, then the conversation.
 
@@ -185,7 +200,7 @@ def build_messages(
     its work on them. Back-to-back messages from one side (which happens when a reply
     failed) are merged, because chat models expect strict turn-taking.
     """
-    out: list[Message] = [{"role": "system", "content": system_prompt(persona, facts, total_facts, web)}]
+    out: list[Message] = [{"role": "system", "content": system_prompt(persona, facts, total_facts, web, incognito)}]
     if transcript and len(history) > 1 and history[-1]["role"] == "user":
         return out + [{"role": "user", "content": as_transcript(history, tz)}]
     for message in history:

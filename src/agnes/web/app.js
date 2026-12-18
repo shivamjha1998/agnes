@@ -5,6 +5,10 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const state = {
   conversationId: null,
+  // An incognito conversation exists only here, in `unsaved`, and is sent whole with
+  // each message. Leaving it, or reloading the page, is the end of it.
+  incognito: false,
+  unsaved: [],
   conversations: [],
   status: null, // the server's last word on whether Agnes is awake; null when unreachable
   reply: null, // AbortController of the reply being received
@@ -227,12 +231,21 @@ async function deleteConversation(conversation) {
   await loadConversations();
 }
 
+function showIncognito() {
+  $("incognito-strip").hidden = !state.incognito;
+  $("incognito").setAttribute("aria-pressed", String(state.incognito));
+}
+
 // The address bar decides which conversation is open, so reload and back/forward work.
 async function route() {
   if (state.reply) state.reply.abort();
+  const incognito = location.hash === "#/incognito";
   const id = /^#\/c\/([\w-]+)$/.exec(location.hash)?.[1] || null;
-  if (id && id === state.conversationId) return;
+  if (incognito ? state.incognito : id && id === state.conversationId) return;
+  state.incognito = incognito;
+  state.unsaved = [];
   state.conversationId = id;
+  showIncognito();
   if (!id) {
     showConversation([]);
   } else {
@@ -309,6 +322,10 @@ async function send(text) {
   const working = document.createElement("p");
   working.className = "working";
   working.setAttribute("role", "status");
+  // Fixed now: if they leave incognito while she is still replying, the rest of
+  // this reply belongs to the conversation that was dropped, not to the next one.
+  const unsaved = state.incognito ? state.unsaved : null;
+  let askedAt = null; // incognito: when the server took the message, once it has
   let said = "";
   let problem = null;
   let refused = false; // she was asleep, so the server took nothing
@@ -327,9 +344,9 @@ async function send(text) {
 
   try {
     for (;;) {
-      const response = await request("/v1/chat", {
+      const response = await request(unsaved ? "/v1/chat/incognito" : "/v1/chat", {
         method: "POST",
-        body: JSON.stringify({ message: text, conversation_id: state.conversationId }),
+        body: JSON.stringify(unsaved ? { message: text, history: unsaved } : { message: text, conversation_id: state.conversationId }),
         signal: reply.signal,
       });
       if (response.status === 503) {
@@ -346,9 +363,13 @@ async function send(text) {
         problem = await problemIn(response);
       } else {
         await readEvents(response, (event) => {
-          if (event.type === "start" && !state.conversationId) {
-            state.conversationId = event.conversation_id;
-            history.replaceState(null, "", `#/c/${event.conversation_id}`);
+          if (event.type === "start") {
+            if (unsaved) {
+              askedAt = event.created_at;
+            } else if (!state.conversationId) {
+              state.conversationId = event.conversation_id;
+              history.replaceState(null, "", `#/c/${event.conversation_id}`);
+            }
           } else if (event.type === "delta") {
             said += event.text;
             draw();
@@ -382,6 +403,10 @@ async function send(text) {
     if (!$("input").value) $("input").value = text;
     resizeInput();
   } else {
+    if (askedAt) {
+      unsaved.push({ role: "user", content: text, created_at: askedAt });
+      if (said) unsaved.push({ role: "assistant", content: said });
+    }
     if (said) setText(hers, "agnes", said);
     else hers.remove();
     if (problem) {
@@ -529,6 +554,22 @@ for (const starter of document.querySelectorAll("[data-prompt]")) {
 $("new").addEventListener("click", () => {
   location.hash = "";
   closeSide();
+  $("input").focus();
+});
+$("incognito").addEventListener("click", () => {
+  if (state.incognito) {
+    // Already there: asking again starts over, with nothing carried across.
+    if (state.reply) state.reply.abort();
+    state.unsaved = [];
+    showConversation([]);
+  } else {
+    location.hash = "#/incognito";
+  }
+  closeSide();
+  $("input").focus();
+});
+$("incognito-leave").addEventListener("click", () => {
+  location.hash = "";
   $("input").focus();
 });
 $("menu").addEventListener("click", toggleSide);

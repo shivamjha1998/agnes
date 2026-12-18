@@ -16,15 +16,16 @@ from urllib.parse import urlsplit
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field
 
 from .agent import reply
+from .backup import BackupError, Backups
 from .config import Config
 from .llm import LLMClient, LLMError
 from .memory import Digester
 from .power import AlwaysOn, Governor, OllamaSwitch, VllmWatcher
 from .prompt import build_messages, fit_history, pick_facts
-from .store import Store
+from .store import MIGRATIONS, Store, now_iso
 from .tailnet import Tailnet
 from .web import Browser
 
@@ -48,6 +49,19 @@ PAGE_HEADERS = {
 class ChatIn(BaseModel):
     message: str = Field(min_length=1, max_length=32_000)
     conversation_id: str | None = None
+
+
+class TurnIn(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=32_000)
+    created_at: AwareDatetime | None = None  # when it was said; the model is shown this on their messages
+
+
+class IncognitoIn(BaseModel):
+    message: str = Field(min_length=1, max_length=32_000)
+    # The server keeps nothing of an incognito conversation, so the client sends
+    # the whole of it so far with every message.
+    history: list[TurnIn] = Field(default_factory=list, max_length=400)
 
 
 class FactIn(BaseModel):
@@ -131,6 +145,7 @@ def create_app(
     *,
     tailnet: Tailnet | None = None,
     browser: Browser | None = None,
+    backups: Backups | None = None,
     background: bool = True,
     on_close=None,
 ) -> FastAPI:
@@ -158,11 +173,23 @@ def create_app(
             if done == 0:
                 await asyncio.sleep(60)  # the model is refusing; don't hammer it
 
+    async def back_up_daily() -> None:
+        while True:
+            try:
+                # On a thread of its own, with its own connection to the database, so
+                # that a reply being streamed is not held up while the copy is made.
+                await asyncio.to_thread(backups.run_if_due)
+            except Exception:
+                log.exception("backing up failed")
+            await asyncio.sleep(cfg.backup.check_seconds)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         tasks = []
         if background:
             tasks = [asyncio.create_task(governor.run()), asyncio.create_task(digest_when_quiet())]
+            if backups:
+                tasks.append(asyncio.create_task(back_up_daily()))
         yield
         for task in tasks:
             task.cancel()
@@ -182,7 +209,10 @@ def create_app(
         supplied = request.headers.get("authorization", "").encode()
         if hmac.compare_digest(supplied, expected):
             return
-        if await from_owners_device(address, host, request.headers.get("origin"), tailnet):
+        # Everything she knows, in one file, is handed over only for the key. A link
+        # on any website can make the owner's browser fetch an address, and for this
+        # address that would drop the file into the downloads of whatever device it was.
+        if path != "/v1/backup" and await from_owners_device(address, host, request.headers.get("origin"), tailnet):
             return
         raise HTTPException(401, "Missing or wrong API key.")
 
@@ -202,6 +232,7 @@ def create_app(
             "web": browser is not None,
             "facts": len(store.facts()),
             "undigested": store.count_undigested(),
+            "backup": backups.status() if backups else None,
         }
 
     @app.get("/healthz")
@@ -238,21 +269,15 @@ def create_app(
 
     # --- chat ------------------------------------------------------------------
 
-    @app.post("/v1/chat")
-    async def chat(body: ChatIn):
-        if not governor.can_chat():
-            raise HTTPException(503, detail=status())
-        conversation_id = body.conversation_id or store.create_conversation()
-        if store.conversation(conversation_id) is None:
-            raise HTTPException(404, "No such conversation.")
+    def answer(history: list[dict], conversation_id: str | None) -> StreamingResponse:
+        """Stream her reply to the last message of ``history``.
 
-        store.add_message(conversation_id, "user", body.message)
+        With a ``conversation_id`` the reply is stored in that conversation, cut short
+        or not. Without one nothing is stored anywhere: the conversation is incognito.
+        """
+        incognito = conversation_id is None
         last_chat[0] = time.monotonic()
-        history = fit_history(
-            store.messages(conversation_id, limit=cfg.memory.history_messages),
-            cfg.memory.history_messages,
-            cfg.memory.history_tokens,
-        )
+        history = fit_history(history, cfg.memory.history_messages, cfg.memory.history_tokens)
         everything = store.facts()
         recent_talk = "\n".join(message["content"] for message in history[-3:])
         facts = pick_facts(everything, recent_talk, cfg.memory.max_facts_in_prompt)
@@ -263,6 +288,7 @@ def create_app(
             history,
             web=browser is not None,
             transcript=llm.spec.history == "transcript",
+            incognito=incognito,
         )
         toolbox = None
         if browser:
@@ -271,7 +297,11 @@ def create_app(
         async def events():
             pieces: list[str] = []
             saved = False
-            yield sse({"type": "start", "conversation_id": conversation_id})
+            opening = {"type": "start", "conversation_id": conversation_id}
+            if incognito:
+                # The client keeps the conversation, and sends this time back with it.
+                opening["created_at"] = history[-1]["created_at"]
+            yield sse(opening)
             try:
                 with governor.chatting():
                     async for event in reply(
@@ -281,19 +311,21 @@ def create_app(
                             pieces.append(event["text"])
                         yield sse(event)
                 said = "".join(pieces).strip()
-                if said:
+                if not said:
+                    yield sse({"type": "error", "message": "The model returned an empty reply."})
+                elif incognito:
+                    yield sse({"type": "done"})
+                else:
                     message = store.add_message(conversation_id, "assistant", said, model=llm.spec.model)
                     saved = True
                     yield sse({"type": "done", "message_id": message["id"]})
-                else:
-                    yield sse({"type": "error", "message": "The model returned an empty reply."})
             except LLMError as exc:
                 log.warning("chat failed: %s", exc)
                 yield sse({"type": "error", "message": str(exc)})
             finally:
                 # If the client hung up or the model died part-way, keep what was said.
                 partial = "".join(pieces).strip()
-                if partial and not saved:
+                if partial and not saved and not incognito:
                     store.add_message(conversation_id, "assistant", partial, model=llm.spec.model)
                 last_chat[0] = time.monotonic()
 
@@ -302,6 +334,30 @@ def create_app(
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
+
+    @app.post("/v1/chat")
+    async def chat(body: ChatIn):
+        if not governor.can_chat():
+            raise HTTPException(503, detail=status())
+        conversation_id = body.conversation_id or store.create_conversation()
+        if store.conversation(conversation_id) is None:
+            raise HTTPException(404, "No such conversation.")
+        store.add_message(conversation_id, "user", body.message)
+        return answer(store.messages(conversation_id, limit=cfg.memory.history_messages), conversation_id)
+
+    # Its own address, not a flag on /v1/chat: a server too old to know the flag would
+    # ignore it and store the conversation. An address it doesn't know, it refuses.
+    @app.post("/v1/chat/incognito")
+    async def chat_incognito(body: IncognitoIn):
+        if not governor.can_chat():
+            raise HTTPException(503, detail=status())
+        now = now_iso()
+        history = [
+            {"role": turn.role, "content": turn.content, "created_at": turn.created_at.isoformat() if turn.created_at else now}
+            for turn in body.history
+        ]
+        history.append({"role": "user", "content": body.message, "created_at": now})
+        return answer(history, None)
 
     # --- conversations ---------------------------------------------------------
 
@@ -344,13 +400,33 @@ def create_app(
             raise HTTPException(404, "No such fact.")
         return {"deleted": fact_id}
 
+    # --- copies of her memory ----------------------------------------------------
+
+    @app.get("/v1/backup")
+    async def download_backup():
+        if backups is None:
+            raise HTTPException(404, "Backups are switched off on the server.")
+        try:
+            content = await asyncio.to_thread(backups.fresh)
+        except BackupError as exc:
+            log.error("could not hand over a backup: %s", exc)
+            raise HTTPException(500, str(exc)) from exc
+        return Response(content, media_type="application/vnd.sqlite3", headers={"Cache-Control": "no-store"})
+
     return app
 
 
 def build_app(cfg: Config) -> FastAPI:
     """Wire the real thing together from the config."""
     http = httpx.AsyncClient()
-    store = Store(cfg.data_dir / "agnes.db")
+    backups = None
+    if cfg.backup.enabled:
+        backups = Backups(cfg.database, cfg.backup_dir, cfg.backup.keep_daily, cfg.backup.keep_monthly)
+        # Opening the store is what upgrades an older database, so the copy comes first.
+        # If it can't be made this raises, and she doesn't start: better than changing
+        # the only copy of her memory with no way back.
+        backups.before_upgrade(len(MIGRATIONS))
+    store = Store(cfg.database)
     chat_model = cfg.model("chat")
     if cfg.power.enabled:
         governor = Governor(
@@ -382,5 +458,6 @@ def build_app(cfg: Config) -> FastAPI:
         governor,
         tailnet=tailnet,
         browser=browser,
+        backups=backups,
         on_close=close,
     )

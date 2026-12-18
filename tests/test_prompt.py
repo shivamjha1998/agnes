@@ -155,3 +155,15 @@ def test_the_first_message_of_a_conversation_needs_no_transcript():
 def test_without_transcript_mode_the_turns_are_sent_as_before():
     built = build_messages("You are Agnes.", [], 0, CHAT, tz=JST)
     assert [m["role"] for m in built] == ["system", "user", "assistant", "user"]
+
+
+def test_an_incognito_conversation_is_announced_to_her_and_an_ordinary_one_is_not():
+    ordinary = system_prompt("You are Agnes.", [fact(1, "Lives in Osaka")], total_facts=1, web=True)
+    incognito = system_prompt("You are Agnes.", [fact(1, "Lives in Osaka")], total_facts=1, web=True, incognito=True)
+    assert "off the record" not in ordinary
+    assert incognito.startswith(ordinary)  # everything she is normally told, and then this
+    assert incognito.endswith("tell them to say it again outside incognito.")
+    assert "don't promise to remember" in incognito
+
+    sent = build_messages("You are Agnes.", [], 0, [message("user", "hi")], tz=JST, incognito=True)
+    assert "## This conversation is off the record" in sent[0]["content"]

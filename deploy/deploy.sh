@@ -4,7 +4,7 @@
 #   ./deploy/deploy.sh [user@host]
 #
 # Safe to run as often as you like. It never touches ~/agnes-data on the server,
-# which is where Agnes's memory and API key live.
+# which is where Agnes's memory and API key live, nor the snapshots in ~/agnes-backups.
 set -eu
 
 HOST="${1:-bob@zgx-8913.local}"
@@ -24,8 +24,10 @@ rsync -az --delete -e "$SSH" \
 echo "==> Starting Agnes on $HOST"
 $SSH "$HOST" 'sh -s' <<'REMOTE'
 set -eu
-mkdir -p ~/agnes-data
-chmod 700 ~/agnes-data # personal data: nobody else on the machine gets to read it
+# Made here, as you: a directory Docker has to create for a mount belongs to root,
+# and Agnes could not write to it.
+mkdir -p ~/agnes-data ~/agnes-backups
+chmod 700 ~/agnes-data ~/agnes-backups # personal data: nobody else on the machine gets to read it
 if [ ! -f ~/agnes-data/agnes.env ]; then
     (umask 077; printf 'AGNES_API_KEY=%s\n' "$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')" > ~/agnes-data/agnes.env)
     echo "Created a new API key in ~/agnes-data/agnes.env"

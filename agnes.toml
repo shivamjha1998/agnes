@@ -43,6 +43,17 @@ ollama_url = "http://127.0.0.1:11434"
 watch_metrics_url = "http://127.0.0.1:8000/metrics" # the qwen vLLM server
 idle_seconds = 120 # qwen must be quiet this long before Agnes's model is loaded again
 
+# --- Copies of her memory ---------------------------------------------------------
+# Once a day Agnes saves a snapshot of her memory in ~/agnes-backups on this machine.
+# She also saves one before a new version of her code changes how the memory is laid
+# out. Those are on the same disk as the memory itself; `agnes /backup` on another
+# machine fetches a copy to keep there.
+
+[backup]
+enabled = true
+keep_daily = 14 # the last snapshot of each of the most recent 14 days...
+keep_monthly = 12 # ...and of each of the most recent 12 months
+
 # --- The internet ----------------------------------------------------------------
 # Agnes can search the web and read pages, through her own search engine on this
 # machine. Searches and page visits do leave the machine; nothing else she does will.

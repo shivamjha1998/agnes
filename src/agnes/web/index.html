@@ -25,6 +25,9 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5l14 14M19 5L5 19"/></svg>
       </button>
     </div>
+    <div class="side-more">
+      <button class="btn btn-ghost btn-sm" id="incognito" type="button" aria-pressed="false">Incognito chat</button>
+    </div>
     <ul class="conversations" id="conversations"></ul>
     <p class="quiet" id="no-conversations" hidden>No conversations yet.</p>
     <div class="side-foot">
@@ -46,6 +49,13 @@
         <svg class="when-dark" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/></svg>
       </button>
     </header>
+
+    <div class="incognito" id="incognito-strip" role="status" hidden>
+      <div class="incognito-inner">
+        <p><strong>Incognito.</strong> This conversation isn't saved, and Agnes learns nothing from it.</p>
+        <button class="btn btn-ghost btn-sm" id="incognito-leave" type="button">Leave incognito</button>
+      </div>
+    </div>
 
     <main class="thread" id="thread">
       <section class="welcome" id="welcome" hidden>

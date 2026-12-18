@@ -13,6 +13,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
+from .backup import KEEP_DAILY, KEEP_MONTHLY
+
 
 @dataclass(frozen=True)
 class ModelSpec:
@@ -77,19 +79,35 @@ class WebConfig:
 
 
 @dataclass(frozen=True)
+class BackupConfig:
+    """Daily snapshots of her memory, kept on the machine she runs on."""
+
+    enabled: bool = False
+    keep_daily: int = KEEP_DAILY  # the last snapshot of each of this many days
+    keep_monthly: int = KEEP_MONTHLY  # ...and of each of this many months
+    check_seconds: float = 600  # how often to look whether today's is still to be taken
+
+
+@dataclass(frozen=True)
 class Config:
     models: dict[str, ModelSpec]
     server: ServerConfig
     memory: MemoryConfig
     power: PowerConfig
     web: WebConfig
+    backup: BackupConfig
     api_key: str | None
     data_dir: Path
+    backup_dir: Path
     persona: str
 
     def model(self, role: str) -> ModelSpec:
         """The spec for a role; roles that aren't configured use the chat model."""
         return self.models.get(role, self.models["chat"])
+
+    @property
+    def database(self) -> Path:
+        return self.data_dir / "agnes.db"
 
 
 def _section(cls, raw: Mapping, name: str):
@@ -136,6 +154,7 @@ def load_config(path: str | Path | None = None, env: Mapping[str, str] | None = 
     ``AGNES_CONFIG``  path to agnes.toml (default: ./agnes.toml)
     ``AGNES_PERSONA`` path to the persona file (default: persona.md beside agnes.toml)
     ``AGNES_DATA``    directory holding the database (default: ./data)
+    ``AGNES_BACKUPS`` directory holding snapshots of the database (default: ./backups)
     ``AGNES_API_KEY`` the key clients must present
     """
     env = os.environ if env is None else env
@@ -150,7 +169,9 @@ def load_config(path: str | Path | None = None, env: Mapping[str, str] | None = 
         memory=_section(MemoryConfig, raw.get("memory", {}), "memory"),
         power=_section(PowerConfig, raw.get("power", {}), "power"),
         web=_section(WebConfig, raw.get("web", {}), "web"),
+        backup=_section(BackupConfig, raw.get("backup", {}), "backup"),
         api_key=env.get("AGNES_API_KEY") or None,
         data_dir=Path(env.get("AGNES_DATA") or "data"),
+        backup_dir=Path(env.get("AGNES_BACKUPS") or "backups"),
         persona=persona_path.read_text(encoding="utf-8").strip(),
     )

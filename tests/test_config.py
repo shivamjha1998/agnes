@@ -117,3 +117,23 @@ def test_how_history_is_shown_is_a_per_model_choice_and_typos_are_caught(tmp_pat
     with pytest.raises(ValueError, match="history"):
         load_config(write(tmp_path, as_text.replace("transcript", "transcrpt")), env={})
     assert load_config("agnes.toml", env={}).model("chat").history == "transcript"
+
+
+def test_backups_are_off_unless_asked_for_and_on_in_the_shipped_config(tmp_path):
+    plain = load_config(write(tmp_path), env={})
+    assert plain.backup.enabled is False
+    assert (plain.backup.keep_daily, plain.backup.keep_monthly) == (14, 12)
+
+    chosen = load_config(write(tmp_path, TOML + "\n[backup]\nenabled = true\nkeep_daily = 3\n"), env={})
+    assert (chosen.backup.enabled, chosen.backup.keep_daily, chosen.backup.keep_monthly) == (True, 3, 12)
+
+    shipped = load_config("agnes.toml", env={}).backup
+    assert shipped.enabled is True
+    assert shipped.keep_daily >= 7 and shipped.keep_monthly >= 6
+
+
+def test_snapshots_go_to_a_directory_of_their_own_named_by_the_environment(tmp_path):
+    cfg = load_config(write(tmp_path), env={"AGNES_DATA": "/data", "AGNES_BACKUPS": "/backups"})
+    assert str(cfg.database) == "/data/agnes.db"
+    assert str(cfg.backup_dir) == "/backups"
+    assert str(load_config(write(tmp_path), env={}).backup_dir) == "backups"

@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from agnes.config import Config, MemoryConfig, ModelSpec, PowerConfig, ServerConfig, WebConfig
+from agnes.config import BackupConfig, Config, MemoryConfig, ModelSpec, PowerConfig, ServerConfig, WebConfig
 from agnes.store import Store
 
 
@@ -54,7 +54,9 @@ def cfg():
         memory=MemoryConfig(),
         power=PowerConfig(),
         web=WebConfig(),
+        backup=BackupConfig(),
         api_key="test-key",
         data_dir=Path("unused"),
+        backup_dir=Path("unused"),
         persona="You are Agnes.",
     )

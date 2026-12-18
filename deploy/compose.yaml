@@ -41,12 +41,16 @@ services:
       AGNES_CONFIG: /app/agnes.toml
       AGNES_PERSONA: /app/persona.md
       AGNES_DATA: /data
+      AGNES_BACKUPS: /backups
     volumes:
       - ../agnes.toml:/app/agnes.toml:ro
       - ../persona.md:/app/persona.md:ro
       # Her memory lives in ~/agnes-data, outside the code directory, so a deploy
-      # can never touch it. Back up that one directory and you have backed up Agnes.
+      # can never touch it.
       - ../../agnes-data:/data
+      # Daily snapshots of it. A directory of its own, so that losing ~/agnes-data
+      # does not take the copies with it. Same disk, though: see `agnes /backup`.
+      - ../../agnes-backups:/backups
       - /etc/localtime:/etc/localtime:ro
       # To ask Tailscale which account a connecting device belongs to. The directory,
       # not the socket file: the socket is recreated whenever Tailscale restarts.
