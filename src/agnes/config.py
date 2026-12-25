@@ -31,6 +31,9 @@ class ModelSpec:
     # How the earlier conversation is shown to the model: "turns" (the usual separate
     # messages) or "transcript" (written out inside one message).
     history: str = "turns"
+    # Sent on top of ``params`` for a reply she is asked to think through first.
+    # Empty for a model that has no such mode.
+    thinking: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -78,6 +81,14 @@ class WebConfig:
     max_steps: int = 5  # rounds of looking things up before she must answer
 
 
+LENGTHS = ("short", "medium", "long")
+
+
+@dataclass(frozen=True)
+class RepliesConfig:
+    length: str = "medium"  # one of LENGTHS: how long her replies are when the client doesn't say
+
+
 @dataclass(frozen=True)
 class BackupConfig:
     """Daily snapshots of her memory, kept on the machine she runs on."""
@@ -96,6 +107,7 @@ class Config:
     power: PowerConfig
     web: WebConfig
     backup: BackupConfig
+    replies: RepliesConfig
     api_key: str | None
     data_dir: Path
     backup_dir: Path
@@ -144,6 +156,7 @@ def _models(raw: Mapping, env: Mapping[str, str]) -> dict[str, ModelSpec]:
             params=params,
             continue_cut_replies=bool(merged.get("continue_cut_replies", False)),
             history=_one_of(merged.get("history", "turns"), ("turns", "transcript"), f"models.{role}.history"),
+            thinking=dict(merged.get("thinking", {})),
         )
     return specs
 
@@ -163,6 +176,8 @@ def load_config(path: str | Path | None = None, env: Mapping[str, str] | None = 
         raw = tomllib.load(f)
 
     persona_path = Path(env.get("AGNES_PERSONA") or path.with_name("persona.md"))
+    replies = _section(RepliesConfig, raw.get("replies", {}), "replies")
+    _one_of(replies.length, LENGTHS, "replies.length")
     return Config(
         models=_models(raw.get("models", {}), env),
         server=_section(ServerConfig, raw.get("server", {}), "server"),
@@ -170,6 +185,7 @@ def load_config(path: str | Path | None = None, env: Mapping[str, str] | None = 
         power=_section(PowerConfig, raw.get("power", {}), "power"),
         web=_section(WebConfig, raw.get("web", {}), "web"),
         backup=_section(BackupConfig, raw.get("backup", {}), "backup"),
+        replies=replies,
         api_key=env.get("AGNES_API_KEY") or None,
         data_dir=Path(env.get("AGNES_DATA") or "data"),
         backup_dir=Path(env.get("AGNES_BACKUPS") or "backups"),

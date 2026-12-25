@@ -3,6 +3,8 @@
 const $ = (id) => document.getElementById(id);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+const LENGTHS = ["short", "medium", "long"];
+
 const state = {
   conversationId: null,
   // An incognito conversation exists only here, in `unsaved`, and is sent whole with
@@ -13,6 +15,8 @@ const state = {
   status: null, // the server's last word on whether Agnes is awake; null when unreachable
   reply: null, // AbortController of the reply being received
   key: readStored("agnes-key"),
+  think: readStored("agnes-think") === "on",
+  length: LENGTHS.find((length) => length === readStored("agnes-length")) || null, // null: whatever the server is set to
 };
 
 class NeedsKey extends Error {}
@@ -135,6 +139,18 @@ function showStatus() {
     $("power-auto").textContent = `Automatic: sleeps while ${other} is in use`;
     for (const radio of document.querySelectorAll('input[name="mode"]')) radio.checked = radio.value === state.status.mode;
   }
+  showOptions();
+}
+
+function canThink() {
+  return Boolean(state.status?.thinking);
+}
+
+function showOptions() {
+  $("think").hidden = !canThink();
+  $("think").setAttribute("aria-pressed", String(state.think));
+  const length = state.length || state.status?.length || "medium";
+  for (const radio of document.querySelectorAll('input[name="length"]')) radio.checked = radio.value === length;
 }
 
 async function refreshStatus() {
@@ -292,6 +308,7 @@ function settle(text) {
 }
 
 function lookingUp(event) {
+  if (event.kind === "thinking") return "Thinking";
   if (event.kind === "read") {
     let site = event.text;
     try {
@@ -327,6 +344,7 @@ async function send(text) {
   const unsaved = state.incognito ? state.unsaved : null;
   let askedAt = null; // incognito: when the server took the message, once it has
   let said = "";
+  let limited = false; // the reply ran into her length limit
   let problem = null;
   let refused = false; // she was asleep, so the server took nothing
   const giveUpWaking = Date.now() + 180_000;
@@ -346,7 +364,12 @@ async function send(text) {
     for (;;) {
       const response = await request(unsaved ? "/v1/chat/incognito" : "/v1/chat", {
         method: "POST",
-        body: JSON.stringify(unsaved ? { message: text, history: unsaved } : { message: text, conversation_id: state.conversationId }),
+        body: JSON.stringify({
+          message: text,
+          ...(unsaved ? { history: unsaved } : { conversation_id: state.conversationId }),
+          think: state.think && canThink(),
+          length: state.length || undefined,
+        }),
         signal: reply.signal,
       });
       if (response.status === 503) {
@@ -371,13 +394,17 @@ async function send(text) {
               history.replaceState(null, "", `#/c/${event.conversation_id}`);
             }
           } else if (event.type === "delta") {
+            if (working.dataset.kind === "thinking") working.remove(); // she has started to speak
             said += event.text;
             draw();
           } else if (event.type === "activity" && state.reply === reply) {
             const follow = nearBottom();
+            working.dataset.kind = event.kind;
             working.textContent = lookingUp(event);
             hers.after(working);
             if (follow) scrollToBottom();
+          } else if (event.type === "limit") {
+            limited = true;
           } else if (event.type === "error") {
             problem = event.message;
           }
@@ -409,6 +436,13 @@ async function send(text) {
     }
     if (said) setText(hers, "agnes", said);
     else hers.remove();
+    if (said && limited) {
+      const note = document.createElement("p");
+      note.className = "limit";
+      note.setAttribute("role", "status");
+      note.textContent = "This reply reached its length limit. Ask Agnes to go on.";
+      hers.after(note);
+    }
     if (problem) {
       const failed = addMessage("agnes", "");
       failed.classList.add("problem");
@@ -571,6 +605,15 @@ $("incognito").addEventListener("click", () => {
 $("incognito-leave").addEventListener("click", () => {
   location.hash = "";
   $("input").focus();
+});
+$("think").addEventListener("click", () => {
+  state.think = !state.think;
+  store("agnes-think", state.think ? "on" : "off");
+  showOptions();
+});
+$("lengths").addEventListener("change", (event) => {
+  state.length = event.target.value;
+  store("agnes-length", state.length);
 });
 $("menu").addEventListener("click", toggleSide);
 narrow.addEventListener("change", closeSide);

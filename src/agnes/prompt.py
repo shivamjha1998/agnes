@@ -53,6 +53,29 @@ INCOGNITO_NOTE = (
 )
 
 
+# What "short" and "medium" replies mean, for the model. "long" has no entry: it is
+# how she writes when left to her persona.
+LENGTH_NOTES = {
+    "short": (
+        "## How long to make your reply\n"
+        "They have asked you to keep replies short. Answer in one to three sentences, the "
+        "way you would in a text message: the answer itself and at most one detail that "
+        "matters. No lists, no headings, no recap. If what they ask for cannot be short, "
+        "such as a draft, a full list or step-by-step instructions, give exactly that and "
+        "nothing around it."
+    ),
+    "medium": (
+        "## How long to make your reply\n"
+        "They have asked you to keep replies to a medium length: no more than about 100 "
+        "words, and fewer whenever a line or two answers the question. At most that is a "
+        "short paragraph or two, or a list of five brief points. Give the conclusion and "
+        "the few details that matter most, and leave the rest for when they ask. No "
+        "headings and no recap at the end. If what they ask for needs more room, such as "
+        "a draft or step-by-step instructions, give exactly that and nothing around it."
+    ),
+}
+
+
 def estimate_tokens(text: str) -> int:
     """A rough token count: about 4 Latin characters per token, 1 per CJK character."""
     cjk = len(_CJK_CHAR.findall(text))
@@ -105,7 +128,12 @@ def pick_facts(facts: list[dict], query: str, limit: int) -> list[dict]:
 
 
 def system_prompt(
-    persona: str, facts: list[dict], total_facts: int, web: bool = False, incognito: bool = False
+    persona: str,
+    facts: list[dict],
+    total_facts: int,
+    web: bool = False,
+    incognito: bool = False,
+    length: str = "long",
 ) -> str:
     if facts:
         known = "\n".join(f"- {fact['text']}" for fact in facts)
@@ -128,6 +156,8 @@ def system_prompt(
         sections.append(WEB_NOTE)
     if incognito:
         sections.append(INCOGNITO_NOTE)
+    if length in LENGTH_NOTES:
+        sections.append(LENGTH_NOTES[length])
     return "\n\n".join(sections)
 
 
@@ -187,6 +217,7 @@ def build_messages(
     web: bool = False,
     transcript: bool = False,
     incognito: bool = False,
+    length: str = "long",
 ) -> list[Message]:
     """The full message list for the model: system prompt, then the conversation.
 
@@ -200,7 +231,9 @@ def build_messages(
     its work on them. Back-to-back messages from one side (which happens when a reply
     failed) are merged, because chat models expect strict turn-taking.
     """
-    out: list[Message] = [{"role": "system", "content": system_prompt(persona, facts, total_facts, web, incognito)}]
+    out: list[Message] = [
+        {"role": "system", "content": system_prompt(persona, facts, total_facts, web, incognito, length)}
+    ]
     if transcript and len(history) > 1 and history[-1]["role"] == "user":
         return out + [{"role": "user", "content": as_transcript(history, tz)}]
     for message in history:

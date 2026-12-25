@@ -1,6 +1,9 @@
 from datetime import timedelta, timezone
 
-from agnes.prompt import as_transcript, build_messages, clip, estimate_tokens, fit_history, pick_facts, stamp, system_prompt, terms
+import pytest
+
+from agnes.config import LENGTHS
+from agnes.prompt import LENGTH_NOTES, as_transcript, build_messages, clip, estimate_tokens, fit_history, pick_facts, stamp, system_prompt, terms
 
 JST = timezone(timedelta(hours=9), "JST")
 
@@ -167,3 +170,29 @@ def test_an_incognito_conversation_is_announced_to_her_and_an_ordinary_one_is_no
 
     sent = build_messages("You are Agnes.", [], 0, [message("user", "hi")], tz=JST, incognito=True)
     assert "## This conversation is off the record" in sent[0]["content"]
+
+
+def test_every_reply_length_but_long_has_something_to_tell_her():
+    assert set(LENGTH_NOTES) == set(LENGTHS) - {"long"}
+
+
+@pytest.mark.parametrize("length", ["short", "medium"])
+def test_a_shorter_reply_length_is_the_last_thing_she_is_told(length):
+    usual = system_prompt("You are Agnes.", [fact(1, "Lives in Osaka")], total_facts=1, web=True, incognito=True)
+    told = system_prompt("You are Agnes.", [fact(1, "Lives in Osaka")], total_facts=1, web=True, incognito=True, length=length)
+    assert told == f"{usual}\n\n{LENGTH_NOTES[length]}"
+    assert f"keep replies {'short' if length == 'short' else 'to a medium length'}" in told
+
+    sent = build_messages("You are Agnes.", [], 0, [message("user", "hi")], tz=JST, length=length)
+    assert sent[0]["content"].endswith(LENGTH_NOTES[length])
+
+
+def test_at_long_she_is_told_nothing_about_length():
+    usual = system_prompt("You are Agnes.", [], total_facts=0)
+    assert system_prompt("You are Agnes.", [], total_facts=0, length="long") == usual
+    assert "How long to make your reply" not in usual
+
+
+def test_the_shorter_lengths_still_allow_what_cannot_be_short():
+    for note in LENGTH_NOTES.values():
+        assert "give exactly that" in note

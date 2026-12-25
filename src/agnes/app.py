@@ -46,9 +46,14 @@ PAGE_HEADERS = {
 }
 
 
+Length = Literal["short", "medium", "long"]
+
+
 class ChatIn(BaseModel):
     message: str = Field(min_length=1, max_length=32_000)
     conversation_id: str | None = None
+    think: bool = False  # think the reply through first, if her model can
+    length: Length | None = None  # None: whatever agnes.toml says
 
 
 class TurnIn(BaseModel):
@@ -62,6 +67,8 @@ class IncognitoIn(BaseModel):
     # The server keeps nothing of an incognito conversation, so the client sends
     # the whole of it so far with every message.
     history: list[TurnIn] = Field(default_factory=list, max_length=400)
+    think: bool = False
+    length: Length | None = None
 
 
 class FactIn(BaseModel):
@@ -229,6 +236,8 @@ def create_app(
         return {
             **governor.status(),
             "model": llm.spec.model,
+            "thinking": bool(llm.spec.thinking),  # whether asking her to think first does anything
+            "length": cfg.replies.length,
             "web": browser is not None,
             "facts": len(store.facts()),
             "undigested": store.count_undigested(),
@@ -269,7 +278,7 @@ def create_app(
 
     # --- chat ------------------------------------------------------------------
 
-    def answer(history: list[dict], conversation_id: str | None) -> StreamingResponse:
+    def answer(history: list[dict], conversation_id: str | None, think: bool, length: str | None) -> StreamingResponse:
         """Stream her reply to the last message of ``history``.
 
         With a ``conversation_id`` the reply is stored in that conversation, cut short
@@ -289,6 +298,7 @@ def create_app(
             web=browser is not None,
             transcript=llm.spec.history == "transcript",
             incognito=incognito,
+            length=length or cfg.replies.length,
         )
         toolbox = None
         if browser:
@@ -305,10 +315,12 @@ def create_app(
             try:
                 with governor.chatting():
                     async for event in reply(
-                        llm, messages, toolbox, cfg.web.max_steps, finish_cut=llm.spec.continue_cut_replies
+                        llm, messages, toolbox, cfg.web.max_steps, finish_cut=llm.spec.continue_cut_replies, think=think
                     ):
                         if event["type"] == "delta":
                             pieces.append(event["text"])
+                        elif event["type"] == "limit":
+                            log.warning("a reply was cut off at max_tokens = %s", llm.spec.params.get("max_tokens"))
                         yield sse(event)
                 said = "".join(pieces).strip()
                 if not said:
@@ -343,7 +355,8 @@ def create_app(
         if store.conversation(conversation_id) is None:
             raise HTTPException(404, "No such conversation.")
         store.add_message(conversation_id, "user", body.message)
-        return answer(store.messages(conversation_id, limit=cfg.memory.history_messages), conversation_id)
+        history = store.messages(conversation_id, limit=cfg.memory.history_messages)
+        return answer(history, conversation_id, body.think, body.length)
 
     # Its own address, not a flag on /v1/chat: a server too old to know the flag would
     # ignore it and store the conversation. An address it doesn't know, it refuses.
@@ -357,7 +370,7 @@ def create_app(
             for turn in body.history
         ]
         history.append({"role": "user", "content": body.message, "created_at": now})
-        return answer(history, None)
+        return answer(history, None, body.think, body.length)
 
     # --- conversations ---------------------------------------------------------
 

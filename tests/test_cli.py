@@ -235,12 +235,15 @@ class ChatApi:
     An exception in place of a reply is raised the way a refusal is, before anything starts.
     """
 
-    def __init__(self, *replies):
+    def __init__(self, *replies, thinking=True):
         self.replies = list(replies)
         self.calls: list[tuple] = []
+        self.options: list[dict] = []  # how each reply was asked for
+        self.thinking = thinking
 
-    def chat(self, message, conversation_id, unsaved=None):
+    def chat(self, message, conversation_id, unsaved=None, **options):
         self.calls.append((message, conversation_id, None if unsaved is None else [dict(turn) for turn in unsaved]))
+        self.options.append(options)
         reply = self.replies.pop(0)
         if isinstance(reply, Exception):
             raise reply
@@ -253,7 +256,70 @@ class ChatApi:
         yield {"type": "done"}
 
     def call(self, method, path, **kwargs):
+        if path == "/v1/status":
+            return {"thinking": self.thinking}
         return {"id": "older-9", "title": "An older one", "messages": []}
+
+
+def test_think_switches_thinking_first_on_and_off_for_the_replies_that_follow(capsys):
+    api = ChatApi([{"type": "activity", "kind": "thinking"}, "Twenty minutes to spare."], ["Yes."])
+    terminal = cli.Terminal(api, color=False)
+
+    terminal.handle("/think")
+    assert "thinks each reply through first" in capsys.readouterr().out
+    terminal.handle("do I make the train?")
+    assert capsys.readouterr().out == "(thinking)\nagnes> Twenty minutes to spare.\n"
+
+    terminal.handle("/think")
+    assert "straight away" in capsys.readouterr().out
+    terminal.handle("sure?")
+
+    assert [options["think"] for options in api.options] == [True, False]
+
+
+def test_think_says_so_when_her_model_cannot_and_stays_off(capsys):
+    api = ChatApi(["Hello."], thinking=False)
+    terminal = cli.Terminal(api, color=False)
+
+    terminal.handle("/think")
+    assert "no way to think first" in capsys.readouterr().out
+    terminal.handle("hi")
+    assert api.options == [{"think": False, "length": None}]
+
+
+def test_length_sets_how_long_her_replies_are_until_it_is_changed(capsys):
+    api = ChatApi(["Hello."], ["Hm."], ["Well."])
+    terminal = cli.Terminal(api, color=False)
+
+    terminal.handle("hi")
+    terminal.handle("/length short")
+    assert "short" in capsys.readouterr().out.splitlines()[-1]
+    terminal.handle("and?")
+    terminal.handle("/length")
+    assert "/length short, /length medium, /length long" in capsys.readouterr().out
+    terminal.handle("/length enormous")
+    terminal.handle("go on")
+
+    assert [options["length"] for options in api.options] == [None, "short", "short"]
+
+
+def test_thinking_and_length_are_sent_only_when_asked_for():
+    seen = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, text='data: {"type": "done"}\n\n')
+
+    api = over_http(handler)
+    list(api.chat("hi", None))
+    list(api.chat("hi", "stored-1", think=True, length="short"))
+    list(api.chat("hi", None, [], think=True, length="medium"))
+
+    assert seen == [
+        {"message": "hi", "conversation_id": None},
+        {"message": "hi", "conversation_id": "stored-1", "think": True, "length": "short"},
+        {"message": "hi", "history": [], "think": True, "length": "medium"},
+    ]
 
 
 def test_an_incognito_conversation_is_kept_only_by_the_terminal_and_sent_whole_each_time(capsys):
@@ -272,6 +338,16 @@ def test_an_incognito_conversation_is_kept_only_by_the_terminal_and_sent_whole_e
     ]
     assert terminal.conversation_id is None
     assert [turn["content"] for turn in terminal.unsaved] == ["I'm thinking of quitting", "Go on.", "tomorrow", "Bold move."]
+
+
+def test_a_reply_that_reached_the_length_limit_is_followed_by_a_note_saying_so(capsys):
+    terminal = cli.Terminal(ChatApi(["Ask if they ", "can", {"type": "limit"}], ["All done."]), color=False)
+
+    terminal.handle("what should I ask?")
+    assert capsys.readouterr().out == f"agnes> Ask if they can\n{cli.LIMIT_NOTE}\n"
+
+    terminal.handle("thanks")
+    assert capsys.readouterr().out == "agnes> All done.\n"
 
 
 def test_leaving_incognito_drops_the_conversation_and_goes_back_to_stored_ones():

@@ -4,7 +4,7 @@ import httpx
 import pytest
 
 from agnes.config import ModelSpec
-from agnes.llm import Finish, LLMClient, LLMError, ToolCall, build_payload, parse_delta
+from agnes.llm import Finish, LLMClient, LLMError, Thinking, ToolCall, build_payload, parse_delta
 
 SPEC = ModelSpec(
     role="chat",
@@ -224,3 +224,16 @@ async def test_the_reason_the_model_stopped_is_reported_last(reason):
     body = delta(content="Hi") + sse({"choices": [{"index": 0, "delta": {}, "finish_reason": reason}]}) + "data: [DONE]\n"
     llm = client(lambda request: httpx.Response(200, text=body))
     assert [item async for item in llm.respond(HELLO)] == ["Hi", Finish(reason)]
+
+
+@pytest.mark.parametrize("field", ["reasoning", "reasoning_content"])
+async def test_reasoning_is_announced_once_and_none_of_it_is_passed_on(field):
+    body = delta(**{field: "Let me"}) + delta(**{field: " add that up."}) + delta(content="6:05.") + "data: [DONE]\n"
+    llm = client(lambda request: httpx.Response(200, text=body))
+    assert [item async for item in llm.respond(HELLO)] == [Thinking(), "6:05.", Finish(None)]
+    assert await llm.complete(HELLO) == "6:05."
+
+
+async def test_a_reply_without_reasoning_announces_none():
+    llm = client(lambda request: httpx.Response(200, text=delta(reasoning="") + delta(content="Hi") + "data: [DONE]\n"))
+    assert [item async for item in llm.respond(HELLO)] == ["Hi", Finish(None)]

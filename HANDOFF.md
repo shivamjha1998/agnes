@@ -1,6 +1,6 @@
 # Agnes: handoff
 
-Written 2026-12-18. Backups of her memory and incognito chat were written and deployed that day; the rest of the code was last changed on 2026-12-01. Everything below was re-checked on the 18th unless a line says otherwise.
+Written 2026-12-18. Backups of her memory and incognito chat were written and deployed that day; the rest of the code was last changed on 2026-12-01. Everything below was re-checked on the 18th unless a line says otherwise. Updated 2026-12-25, when the limit on the length of a reply was raised and the "Think first" switch and the choice of reply length were added.
 
 Agnes is a private AI companion for one person (the owner). She runs on the owner's HP ZGX Nano, a small NVIDIA GB10 machine at their home, and is reached from their other devices over Tailscale. The design rule everything hangs off is the owner's: **models get swapped as better ones appear, but what Agnes knows about them must survive every swap.**
 
@@ -9,7 +9,7 @@ Agnes is a private AI companion for one person (the owner). She runs on the owne
 From this directory on the owner's Mac:
 
 ```
-.venv/bin/pytest -q            # 322 tests, all passing
+.venv/bin/pytest -q            # 358 tests, all passing
 .venv/bin/agnes /status        # is the live Agnes awake, and when was her memory last copied? (read-only)
 .venv/bin/agnes                # chat with the live Agnes from the terminal
 .venv/bin/agnes -i             # the same, incognito: nothing from the chat is kept
@@ -20,7 +20,7 @@ From this directory on the owner's Mac:
 
 The web page is at **https://zgx-8913.tailaa9eb1.ts.net/** from any device signed in to the owner's Tailscale account.
 
-Read "Agreements with the owner" before touching the live system. The owner has been using the live Agnes since 2026-12-01 and she holds 39 remembered facts. On the 18th she held no conversations: 122 messages had been stored since the 1st and every conversation had been deleted before the first backup was taken. Who deleted them was not established; the owner has been asked.
+Read "Agreements with the owner" before touching the live system. The owner has been using the live Agnes since 2026-12-01 and she holds 39 remembered facts. On the 18th she held no conversations: 122 messages had been stored since the 1st and every conversation had been deleted before the first backup was taken. Who deleted them was not established; the owner has been asked. On the 25th she held 5 conversations and 120 facts.
 
 ## Where things stand
 
@@ -32,10 +32,12 @@ Read "Agreements with the owner" before touching the live system. The owner has 
 | Web page (phone and desktop) | Working; the owner confirmed it on their iPhone |
 | Internet access (search and read pages) | Working as of 2026-12-01 |
 | Yielding the machine to the other model server | Working as of 2026-12-01 |
-| Replies cut off mid-sentence | Fixed 2026-12-01. On 2026-12-18 the owner said they think it is fixed |
+| Replies cut off mid-sentence | The fault in the model's own endings was fixed 2026-12-01 and has not come back. On 2026-12-25 the owner reported a reply cut off: it and four others since the 21st had run into the limit of 1,024 tokens a reply. The limit is 4,096 since that day, and a reply that reaches it is marked |
+| Thinking a reply through first | Working since 2026-12-25: "Think first" on the page, `/think` in the terminal. Off unless switched on. The owner has not tried it yet |
+| Reply length (short, medium, long) | Working since 2026-12-25: three choices above the message box, `/length` in the terminal. Medium unless another is chosen; before that day everything was what is now called long. The owner has not tried it yet |
 | Voice, iOS app | Not started. The owner said text first, voice later |
-| Version control | A git repository with `origin` on GitHub, set up by the owner on 2026-12-18. The repository is public. The backup and incognito work was committed and pushed to `main` that day, at the owner's request |
-| Backups of her memory | Working since 2026-12-18. Daily on the ZGX by herself; on the Mac only when `agnes /backup` is run. One copy in each place so far |
+| Version control | A git repository with `origin` on GitHub, set up by the owner on 2026-12-18. The repository is public. The backup and incognito work was committed and pushed to `main` that day, at the owner's request. The work of 2026-12-25 (reply limit, thinking, reply length) was committed and pushed to `main` that day too |
+| Backups of her memory | Working since 2026-12-18. Daily on the ZGX by herself (8 kept on 2026-12-25, the newest from that day); on the Mac only when `agnes /backup` is run, which was once, on the 18th |
 | Incognito chat | Working since 2026-12-18, on the web page and in the terminal client. Checked live with one throwaway message. The owner has not tried it yet |
 
 ## How it fits together
@@ -130,6 +132,18 @@ These came from the owner directly and are not negotiable without asking them.
 
 **A second safety net** (`continue_cut_replies = true`): if a reply still ends mid-sentence, the unfinished text is handed back and the model continues from that exact point. It is not used when the reply ran into the length limit.
 
+**The limit on a reply's length is a backstop, not a way to keep her brief.** A reply that reaches `max_tokens` stops wherever it had got to, usually mid-sentence, and it is not picked up again the way a reply the model ended early is: the limit is what bounds a reply that will not end. So it sits well above what she writes. Her long answers run to about 1,000 tokens; at 1,024 five of the 36 replies stored on 2026-12-25 had been cut. At 4,096 a runaway reply takes about two and a half minutes to hit it.
+
+**A reply that reaches the limit says so.** The reply stream ends with a `limit` event, `agnes-core` logs a warning, and the page and the terminal client put a line under the reply telling the owner to ask her to go on. Whether a reply was cut is not stored, so the line is gone after a reload. To tell a limit cut from the older fault after the fact, see the last section.
+
+**Thinking is asked for message by message, and what it means for a model is in agnes.toml.** `[models.chat.thinking]` holds the settings sent on top of the usual ones when a message arrives with `think: true`; today that is one line, because `[models.chat.params]` switches this model's thinking off for speed. A model with no such section cannot think, `/v1/status` says so, and the page hides the switch. What she thinks is thrown away: the clients are told only that she has started. Thinking uses up part of the reply's length limit. A reply being picked up after it stopped mid-sentence is not thought over again.
+
+**Reply length is something she is told, not a limit.** For short and medium a paragraph is added at the very end of her instructions (`LENGTH_NOTES` in [src/agnes/prompt.py](src/agnes/prompt.py)); for long nothing is added and her persona decides. Cutting replies off at a number of tokens is what item 13 below is about. `[replies] length` in agnes.toml is used when a client does not say; the page and the terminal can send another with each message. Both shorter lengths tell her to give in full anything that cannot be short, such as a draft. Her persona file is untouched.
+
+**Measured on the live model on 2026-12-25**, with made-up questions in incognito: short gave 17 to 71 words, medium 55 to 108, long 3 to 426. The first wording of medium said "about 100 words" and she padded a trivial question up to it; it now says "no more than". When changing these words, measure again: `LENGTH_NOTES` is the only place that needs editing.
+
+**The page keeps both choices on the device** (in the browser's storage), and the terminal keeps them until it is quit. Nothing about them is stored with a conversation.
+
 **Agnes backs up her own memory; nothing on the ZGX is scheduled to do it for her.** Once a day (`[backup]` in agnes.toml) she saves a snapshot to `~/agnes-backups`, checks that it opens and is undamaged, and thins out old ones: the last of each of 14 days and of each of 12 months. Doing it inside `agnes-core` needs no sudo and no timer to keep alive, and it lets `/v1/status` and `agnes /status` say when the last one was taken and whether the latest attempt failed. A backup that fails silently was the thing to avoid.
 
 **A snapshot is taken through SQLite, not by copying the file.** The newest messages sit in a separate log file beside the database until SQLite folds them in, so a copied `agnes.db` can be missing the latest conversation.
@@ -163,19 +177,24 @@ In rough order of importance.
 1. **Nothing copies her memory off the ZGX on a schedule.** `agnes /backup` has to be run by hand on the Mac; it was run once, on 2026-12-18. Until it is run again the only up-to-date copies share a disk with the memory. The owner was offered a daily job on the Mac on the 18th and said to leave it as it is.
 2. **All stored conversations were gone on 2026-12-18**, before any backup existed, so they cannot be brought back. If the owner did not delete them, find out what did before trusting anything else here.
 3. **A restore has never been done on the ZGX.** The restore itself is tested, and was run for real on the Mac against a throwaway database. On the ZGX, `./deploy/restore.sh` has only listed the snapshots, which exercises the one-off container a restore runs in but not the stopping and starting of `agnes-core`. A restore replaces the live memory, so trying one needs the owner's say-so.
-4. **Only the first day of daily snapshots has been seen.** The first was taken when the new code started. Look at `agnes /status` on a later day to see that the next one arrived.
+4. **The ZGX went down without a clean shutdown on 2026-12-23** and came back at 17:25 local time; the last log line before it is from 16:32. The cause is not known and the owner was told on the 25th. Agnes and her memory came back by themselves. It left `agnes-ollama`'s log awkward to read (see the last section).
 5. **The GitHub repository is public, and this file is in it**, including what it says about the SSH password, the machine's names and port 8000. That has been so since the owner's first commit. The owner was told on 2026-12-18. No key or password is in the repository.
 6. **The web page says nothing about backups.** Only `agnes /status` does.
-7. **Replies to big questions may now run long.** After the fix, test replies to one heavy question ran 1,800 to 3,800 characters, against 1,300 to 1,900 before. Her persona asks for brevity. The owner was told and has not said whether they want it tuned.
+7. **At long, nothing but her persona holds a reply back.** The owner said on 2026-12-25 that her replies were too long, and medium became the default that day. At long her longest real replies were about 3,500 characters, and with the limit at 4,096 tokens one can run to roughly four times that.
 8. **Short replies with no final punctuation** (such as "ok") trigger a needless resume attempt, costing a second or two.
 9. **No browser tests in the repo.** The page, incognito included, was checked by driving a real browser against a stand-in server, using throwaway scripts that were not kept. Incognito on the live page has not been opened in a browser; the live check went through the terminal client, and the live server was seen to serve the new page files.
 10. **The other server's port 8000 answers anyone on the home Wi-Fi without a key.** The owner was told twice and left it; it is their service.
 11. **Some news search engines refuse the search service** from this address (Google News, DuckDuckGo News). Others cover for them.
 12. **On the web page, "New chat" and "Incognito chat" are inside the sidebar**, so they are hidden while the sidebar is collapsed.
-13. **An incognito chat on the web page is lost on reload**, including an accidental one. The page does not ask before leaving. Keeping it anywhere that survives a reload would mean storing it.
-14. **Thinking is switched off** for speed. There is no way yet to ask her to think harder for one question.
-15. **Newer Ollama exists** (0.40.23 on 2026-12-18); only 0.40.18 has been used. Qwen4, the model generation after hers, needs 0.40.21 or later; its uncensored build from the same publisher is `huihui_ai/Qwen4-abliterated` (35B, 36 GB at her current quality setting). Not tried.
-16. **The Python docstrings were not all checked** against the owner's team conventions. Files written before those conventions were loaded were left as they were.
+13. **Five stored replies still end mid-sentence**, in three conversations from 21 to 25 December. They were cut at the old limit and were left as they are; the owner can ask her to go on in the two conversations where a cut reply is the last message.
+14. **She holds exactly as many facts as are sent whole with every reply** (120, `max_facts_in_prompt`). From the next fact on she is sent only the ones that look relevant to the last few messages. That is tested, and has not yet happened on the live system.
+15. **An incognito chat on the web page is lost on reload**, including an accidental one. The page does not ask before leaving. Keeping it anywhere that survives a reload would mean storing it.
+16. **At medium she says more than she needs to on a trivial question**: about 55 words where at long she answered in three. The wording was tightened once; it could be tightened again.
+17. **Thinking and reply length are set on each device separately**, and a single question from the command line (`agnes "..."`) cannot ask for either: it gets no thinking and the server's length.
+18. **How much thinking helps has not been measured.** One made-up sum was answered correctly with and without it. Only `reasoning_effort = "medium"` was tried; whether other values think for longer on this model is not known.
+19. **Newer Ollama exists** (0.40.23 on 2026-12-18); only 0.40.18 has been used. Qwen4, the model generation after hers, needs 0.40.21 or later; its uncensored build from the same publisher is `huihui_ai/Qwen4-abliterated` (35B, 36 GB at her current quality setting). Not tried.
+20. **The server's libraries are not pinned to versions.** When Docker has to rebuild that part of the image, as it did on the deploy of 2026-12-25, `agnes-core` gets whatever FastAPI, Uvicorn and httpx are newest (0.168.4, 0.58.0 and 0.29.0 that day), which the tests on the Mac have not run against. It worked: status, chat and streaming were checked live afterwards.
+21. **The Python docstrings were not all checked** against the owner's team conventions. Files written before those conventions were loaded were left as they were.
 
 An empty file, `001.md`, was in this directory before any work began. It is the owner's and has not been touched.
 
@@ -187,3 +206,7 @@ Two things made the cut-off investigation possible:
 - The model runner inside `agnes-ollama` is a `llama-server` on a local port (visible in the container's process list). Its `/completion` endpoint takes a raw prompt and reports why generation stopped and the probability of each next token.
 
 Do this kind of work on the ZGX only, print sizes rather than content, and expect Agnes to respond slowly to the owner while it runs.
+
+To find out why a particular reply stopped, no experiment is needed. `agnes-ollama`'s log has a line for every reply of the form `eval time = ... / N tokens`, at the second the reply was stored. N equal to `max_tokens` means the reply ran into the limit; anything less means the model ended it. `cut_short()` in [src/agnes/agent.py](src/agnes/agent.py) picks out the stored replies that read as unfinished.
+
+Since the ZGX's restarts on 18 and 23 December, `docker logs agnes-ollama` stops at the first restart when read from the start, and `--since` and `--until` return nothing. `--tail N` works: up to about 56,000 lines reached back to the restart of the 23rd on the 25th, and 120,000 to 127,000 returned the stretch from the 21st to the 23rd. The log grows by a line every three seconds, so those numbers move.

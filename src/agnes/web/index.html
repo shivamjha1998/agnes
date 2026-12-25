@@ -77,6 +77,15 @@
     </div>
 
     <form class="composer" id="composer">
+      <div class="options">
+        <button class="btn btn-ghost btn-sm" id="think" type="button" aria-pressed="false" hidden>Think first</button>
+        <fieldset class="choices" id="lengths">
+          <legend class="sr-only">Reply length</legend>
+          <label class="choice"><input type="radio" name="length" value="short"><span>Short</span></label>
+          <label class="choice"><input type="radio" name="length" value="medium"><span>Medium</span></label>
+          <label class="choice"><input type="radio" name="length" value="long"><span>Long</span></label>
+        </fieldset>
+      </div>
       <div class="composer-inner">
         <textarea class="field" id="input" rows="1" placeholder="Message Agnes" aria-label="Message Agnes" autocomplete="off"></textarea>
         <button class="btn" id="send" type="submit">Send</button>

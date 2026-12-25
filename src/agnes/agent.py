@@ -6,7 +6,7 @@ import re
 import unicodedata
 from collections.abc import AsyncIterator
 
-from .llm import Finish, LLMClient, Message, ToolCall
+from .llm import Finish, LLMClient, Message, Thinking, ToolCall
 
 MAX_RESUMES = 6  # times one reply may be picked up again after the model stopped early
 _BARE_MARKER = re.compile(r"(^|\n)[ \t]*(\d{1,3}[.)]|[-*+•]|#{1,6})[ \t]*$")
@@ -40,11 +40,15 @@ async def reply(
     toolbox=None,
     max_steps: int = 5,
     finish_cut: bool = False,
+    think: bool = False,
 ) -> AsyncIterator[dict]:
     """The reply as a stream of events.
 
     ``{"type": "delta", "text": ...}`` is the next piece of what she says, and
-    ``{"type": "activity", ...}`` announces a lookup just before it starts.
+    ``{"type": "activity", ...}`` announces a lookup just before it starts, or with
+    ``"kind": "thinking"`` that she has begun to think before she speaks.
+    ``{"type": "limit"}`` comes last when the reply ran into the length limit, so
+    what was streamed stops wherever she had got to.
     ``messages`` grows in place with each tool call and its result.
 
     ``toolbox`` needs ``tools`` (the specs offered to the model), ``describe(call)``
@@ -54,6 +58,8 @@ async def reply(
     With ``finish_cut``, a reply the model ends mid-sentence is handed back to it as
     an unfinished assistant message, and what it adds is streamed on seamlessly.
     That needs a model server that continues a trailing assistant message.
+
+    With ``think``, the model is sent its thinking settings as well, if it has any.
     """
     said_before_lookup = False
     saying = ""  # what she has said since the last lookup: the message being written now
@@ -64,9 +70,14 @@ async def reply(
         # Once the lookups are used up she is offered no tools, so a reply can't end on one.
         tools = toolbox.tools if toolbox and steps < max_steps else None
         text, calls, why = "", [], None
-        async for item in llm.respond(messages, tools=tools):
+        # A reply being picked up again is already under way: there is nothing left to think over.
+        extra = llm.spec.thinking if think and not handed_back else {}
+        async for item in llm.respond(messages, tools=tools, **extra):
             if isinstance(item, ToolCall):
                 calls.append(item)
+                continue
+            if isinstance(item, Thinking):
+                yield {"type": "activity", "kind": "thinking"}
                 continue
             if isinstance(item, Finish):
                 why = item.reason
@@ -106,4 +117,6 @@ async def reply(
             messages.append({"role": "assistant", "content": saying})
             handed_back = True
             continue
+        if not chose_to_stop:
+            yield {"type": "limit"}
         return

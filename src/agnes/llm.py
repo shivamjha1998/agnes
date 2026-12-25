@@ -34,6 +34,11 @@ class ToolCall:
 
 
 @dataclass(frozen=True)
+class Thinking:
+    """The model has started reasoning before it answers. What it reasons is not passed on."""
+
+
+@dataclass(frozen=True)
 class Finish:
     """Why the model stopped: "stop" (its own choice), "length" (hit max_tokens), "tool_calls"."""
 
@@ -96,11 +101,12 @@ class LLMClient:
 
     async def respond(
         self, messages: list[Message], tools: list[dict] | None = None, **overrides
-    ) -> AsyncIterator[str | ToolCall | Finish]:
+    ) -> AsyncIterator[str | Thinking | ToolCall | Finish]:
         """Yield the reply's text piece by piece, then any tool calls, then a ``Finish``.
 
-        A thinking model's ``reasoning`` is not part of the answer and is dropped.
-        Tool calls arrive in fragments and are yielded whole, after the text.
+        A thinking model's ``reasoning`` is not part of the answer and is dropped; one
+        ``Thinking`` is yielded when it begins. Tool calls arrive in fragments and are
+        yielded whole, after the text.
         """
         payload = build_payload(self.spec, messages, stream=True, overrides=overrides)
         if tools:
@@ -108,6 +114,7 @@ class LLMClient:
         url = f"{self.spec.base_url}/chat/completions"
         calls: dict[int, dict] = {}
         finish = None
+        thought = False
         try:
             async with self._http.stream(
                 "POST", url, json=payload, headers=self._headers(), timeout=TIMEOUT
@@ -121,6 +128,10 @@ class LLMClient:
                         continue
                     finish = choice.get("finish_reason") or finish
                     delta = choice.get("delta") or {}
+                    # Ollama calls the field "reasoning"; other servers, "reasoning_content".
+                    if not thought and (delta.get("reasoning") or delta.get("reasoning_content")):
+                        thought = True
+                        yield Thinking()
                     if delta.get("content"):
                         yield delta["content"]
                     for position, piece in enumerate(delta.get("tool_calls") or []):

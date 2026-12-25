@@ -23,12 +23,15 @@ from urllib.parse import urlsplit
 import httpx
 
 from .backup import KEEP_DAILY, KEEP_MONTHLY, BackupError, Snapshot, check, keep, prune, snapshots, summary
+from .config import LENGTHS
 
 CONFIG_PATH = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "agnes" / "client.toml"
 
 HELP = """\
 /new              start a fresh conversation
 /incognito        start one that is not saved, and that she learns nothing from
+/think            she thinks each reply through first: slower, fewer slips (again to stop)
+/length NAME      how long her replies are: short, medium or long
 /list             recent conversations
 /open ID          continue one of them
 /facts            what Agnes knows about you
@@ -39,6 +42,8 @@ HELP = """\
 /wake  /sleep     keep her model loaded / unloaded regardless of the other model
 /auto             go back to yielding to the other model automatically
 /quit             leave (Ctrl-D works too)"""
+
+LIMIT_NOTE = "(that reply reached its length limit: ask her to go on)"
 
 
 class ApiError(Exception):
@@ -146,17 +151,30 @@ class Api:
     def fetch(self, path: str) -> bytes:
         return self._send("GET", path).content
 
-    def chat(self, message: str, conversation_id: str | None, unsaved: list[dict] | None = None) -> Iterator[dict]:
+    def chat(
+        self,
+        message: str,
+        conversation_id: str | None,
+        unsaved: list[dict] | None = None,
+        think: bool = False,
+        length: str | None = None,
+    ) -> Iterator[dict]:
         """The events of one reply.
 
         ``unsaved`` makes it incognito: it is the conversation so far, which the server
         answers from and does not keep. An empty list is an incognito conversation
         that is just starting; None is an ordinary, stored one.
+
+        ``length`` is one of ``LENGTHS``; None leaves it to the server's setting.
         """
         if unsaved is None:
             path, body = "/v1/chat", {"message": message, "conversation_id": conversation_id}
         else:
             path, body = "/v1/chat/incognito", {"message": message, "history": unsaved}
+        if think:
+            body["think"] = True
+        if length:
+            body["length"] = length
         try:
             with self.http.stream("POST", path, json=body) as response:
                 if response.status_code != 200:
@@ -174,7 +192,9 @@ class Api:
 
 
 def looking_up(event: dict) -> str:
-    """One line for a lookup Agnes has just started."""
+    """One line for something Agnes has just started doing before she answers."""
+    if event.get("kind") == "thinking":
+        return "(thinking)"
     if event.get("kind") == "read":
         return f"(reading {urlsplit(event['text']).hostname or event['text']})"
     return f"(searching the web: {event['text']})"
@@ -200,6 +220,8 @@ class Terminal:
         # An incognito conversation so far. It exists nowhere but here, and is gone
         # when it is left. None outside incognito.
         self.unsaved: list[dict] | None = None
+        self.think = False
+        self.length: str | None = None  # None: whatever the server is set to
         self.color = color
 
     def tint(self, text: str, code: str) -> str:
@@ -230,10 +252,11 @@ class Terminal:
 
     def _stream(self, text: str) -> None:
         started = False
+        limited = False
         said: list[str] = []
         asked_at = None  # incognito: when the server took the message, once it has
         try:
-            for event in self.api.chat(text, self.conversation_id, self.unsaved):
+            for event in self.api.chat(text, self.conversation_id, self.unsaved, think=self.think, length=self.length):
                 if event["type"] == "start":
                     if self.unsaved is None:
                         self.conversation_id = event["conversation_id"]
@@ -253,6 +276,8 @@ class Terminal:
                         print()
                         started = False
                     self.note(looking_up(event))
+                elif event["type"] == "limit":
+                    limited = True
                 elif event["type"] == "error":
                     print()
                     self.note(f"(something went wrong: {event['message']})")
@@ -268,6 +293,8 @@ class Terminal:
                     self.unsaved.append({"role": "assistant", "content": reply})
         if started:
             print()
+        if limited:
+            self.note(LIMIT_NOTE)
 
     # --- commands --------------------------------------------------------------
 
@@ -284,6 +311,14 @@ class Terminal:
             self.note("New conversation.")
         elif name == "/incognito":
             self.go_incognito()
+        elif name == "/think":
+            self.set_thinking(not self.think)
+        elif name == "/length":
+            if rest in LENGTHS:
+                self.length = rest
+                self.note(f"Her replies are {rest} from here on.")
+            else:
+                self.note(f"Say which: {', '.join('/length ' + name for name in LENGTHS)}.")
         elif name == "/list":
             for c in self.api.call("GET", "/v1/conversations"):
                 marker = "*" if c["id"] == self.conversation_id else " "
@@ -320,6 +355,13 @@ class Terminal:
     def go_incognito(self) -> None:
         self.conversation_id, self.unsaved = None, []
         self.note("Incognito. This conversation isn't saved, and Agnes learns nothing from it. /new goes back to normal.")
+
+    def set_thinking(self, on: bool) -> None:
+        if on and not self.api.call("GET", "/v1/status").get("thinking"):
+            self.note("The model she runs on has no way to think first.")
+            return
+        self.think = on
+        self.note("She thinks each reply through first now. /think again to stop." if on else "She answers straight away again.")
 
     def show_status(self, status: dict) -> None:
         print(f"Agnes is {describe(status)}.")

@@ -1,6 +1,8 @@
+from pathlib import Path
+
 import pytest
 
-from agnes.config import load_config
+from agnes.config import LENGTHS, load_config
 
 TOML = """
 [server]
@@ -15,6 +17,9 @@ api_key_env = "CHAT_KEY"
 [models.chat.params]
 temperature = 0.7
 max_tokens = 1024
+
+[models.chat.thinking]
+reasoning_effort = "medium"
 
 [models.memory.params]
 temperature = 0
@@ -137,3 +142,29 @@ def test_snapshots_go_to_a_directory_of_their_own_named_by_the_environment(tmp_p
     assert str(cfg.database) == "/data/agnes.db"
     assert str(cfg.backup_dir) == "/backups"
     assert str(load_config(write(tmp_path), env={}).backup_dir) == "backups"
+
+
+def test_the_settings_for_thinking_a_reply_through_are_read_per_model(tmp_path):
+    assert load_config(write(tmp_path), env={}).model("chat").thinking == {"reasoning_effort": "medium"}
+    without = TOML.replace('[models.chat.thinking]\nreasoning_effort = "medium"\n', "")
+    assert load_config(write(tmp_path, without), env={}).model("chat").thinking == {}
+
+
+def test_reply_length_is_medium_unless_the_file_says_otherwise(tmp_path):
+    assert load_config(write(tmp_path), env={}).replies.length == "medium"
+    assert load_config(write(tmp_path, TOML + '\n[replies]\nlength = "short"\n'), env={}).replies.length == "short"
+
+
+def test_a_reply_length_that_does_not_exist_is_refused(tmp_path):
+    with pytest.raises(ValueError, match="replies.length"):
+        load_config(write(tmp_path, TOML + '\n[replies]\nlength = "tiny"\n'), env={})
+
+
+def test_the_shipped_settings_file_can_be_read_and_lets_her_think(tmp_path):
+    shipped = Path(__file__).parent.parent / "agnes.toml"
+    cfg = load_config(shipped, env={"AGNES_PERSONA": str(shipped.with_name("persona.md"))})
+    chat = cfg.model("chat")
+    assert chat.thinking and set(chat.thinking) <= set(chat.params)  # it only changes settings she already has
+    assert chat.thinking != {key: chat.params[key] for key in chat.thinking}
+    assert cfg.model("memory").params["reasoning_effort"] == chat.params["reasoning_effort"]
+    assert cfg.replies.length in LENGTHS

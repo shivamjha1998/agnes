@@ -1,7 +1,9 @@
+import dataclasses
+
 import pytest
 
 from agnes.agent import MAX_RESUMES, cut_short, reply
-from agnes.llm import Finish, ToolCall
+from agnes.llm import Finish, Thinking, ToolCall
 from conftest import FakeLLM
 
 SEARCH = ToolCall(id="call_1", name="search_web", arguments='{"query": "nikkei"}')
@@ -227,6 +229,38 @@ async def test_a_reply_that_hit_the_length_limit_is_not_picked_up_again():
     assert len(llm.calls) == 1
 
 
+@pytest.mark.parametrize("finish_cut", [False, True])
+async def test_a_reply_that_hit_the_length_limit_ends_by_saying_so(finish_cut):
+    llm = FakeLLM(["A full sentence, as it happens.", Finish("length")])
+    got = await events_with(llm, question(), finish_cut=finish_cut)
+    assert [event["type"] for event in got] == ["delta", "limit"]
+
+
+async def test_a_reply_the_model_ended_itself_does_not_mention_the_limit():
+    finished = FakeLLM(["Short and done.", Finish("stop")])
+    assert [event["type"] for event in await events_with(finished, question(), finish_cut=True)] == ["delta"]
+
+    # Ended mid-sentence by choice, and adding nothing when asked to carry on.
+    gave_up = FakeLLM(["cut off mid", Finish("stop")], [Finish("stop")], [Finish("stop")])
+    assert [event["type"] for event in await events_with(gave_up, question(), finish_cut=True)] == ["delta"]
+    assert len(gave_up.calls) == 3
+
+
+async def test_the_limit_is_reported_when_it_is_hit_while_finishing_a_cut_reply():
+    llm = FakeLLM(["if you're not used", Finish("stop")], [" to it, then you will find that", Finish("length")])
+    got = await events_with(llm, question(), finish_cut=True)
+    assert text_of(got) == "if you're not used to it, then you will find that"
+    assert got[-1] == {"type": "limit"}
+    assert len(llm.calls) == 2
+
+
+async def test_running_into_the_limit_before_a_lookup_is_not_the_end_of_the_reply():
+    llm = FakeLLM(["Let me check.", SEARCH, Finish("length")], ["The Nikkei rose.", Finish("stop")])
+    got = await events_with(llm, question(), Toolbox(), finish_cut=True)
+    assert "limit" not in [event["type"] for event in got]
+    assert text_of(got) == "Let me check.\n\nThe Nikkei rose."
+
+
 async def test_a_reply_the_model_chose_to_end_mid_sentence_is_picked_up():
     llm = FakeLLM(["if you're not used", Finish("stop")], [" to it.", Finish("stop")])
     got = await events_with(llm, question(), finish_cut=True)
@@ -235,3 +269,51 @@ async def test_a_reply_the_model_chose_to_end_mid_sentence_is_picked_up():
 
 async def events_with(llm, messages, toolbox=None, max_steps=5, finish_cut=False):
     return [event async for event in reply(llm, messages, toolbox, max_steps, finish_cut=finish_cut)]
+
+
+# --- thinking a reply through first ---------------------------------------------
+
+
+def thinker(*replies):
+    llm = FakeLLM(*replies)
+    llm.spec = dataclasses.replace(llm.spec, thinking={"reasoning_effort": "medium"})
+    return llm
+
+
+async def think(llm, messages, toolbox=None, **options):
+    return [event async for event in reply(llm, messages, toolbox, think=True, **options)]
+
+
+async def test_asked_to_think_the_model_is_sent_its_thinking_settings_and_the_thinking_is_announced():
+    llm = thinker([Thinking(), "It ", "arrives at 17:40."])
+    got = await think(llm, question())
+    assert got[0] == {"type": "activity", "kind": "thinking"}
+    assert text_of(got) == "It arrives at 17:40."
+    assert llm.overrides == [{"reasoning_effort": "medium"}]
+
+
+async def test_not_asked_to_think_the_model_is_sent_nothing_extra():
+    llm = thinker("Good evening.")
+    await events(llm, question())
+    assert llm.overrides == [{}]
+
+
+async def test_a_model_with_no_thinking_settings_just_answers():
+    llm = FakeLLM("Good evening.")
+    got = await think(llm, question())
+    assert text_of(got) == "Good evening."
+    assert llm.overrides == [{}]
+
+
+async def test_she_thinks_again_after_a_lookup():
+    llm = thinker([Thinking(), SEARCH], [Thinking(), "The Nikkei rose."])
+    got = await think(llm, question(), Toolbox())
+    assert [(event["type"], event.get("kind")) for event in got][:3] == [("activity", "thinking"), ("activity", "search"), ("activity", "thinking")]
+    assert llm.overrides == [{"reasoning_effort": "medium"}] * 2
+
+
+async def test_a_reply_being_picked_up_again_is_not_thought_over_a_second_time():
+    llm = thinker([Thinking(), "if you're not used", Finish("stop")], [" to it.", Finish("stop")])
+    got = await think(llm, question(), finish_cut=True)
+    assert text_of(got) == "if you're not used to it."
+    assert llm.overrides == [{"reasoning_effort": "medium"}, {}]

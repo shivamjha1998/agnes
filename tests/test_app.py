@@ -1,19 +1,21 @@
 import dataclasses
 import json
+import logging
 import re
 import sqlite3
 import time
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from agnes.app import build_app, client_allowed, create_app
 from agnes.backup import BEFORE_UPGRADE, Backups, check, keep, snapshots
-from agnes.config import BackupConfig, WebConfig
-from agnes.llm import LLMError, ToolCall
+from agnes.config import BackupConfig, RepliesConfig, WebConfig
+from agnes.llm import Finish, LLMError, Thinking, ToolCall
 from agnes.memory import Digester
 from agnes.power import AlwaysOn
-from agnes.prompt import stamp
+from agnes.prompt import LENGTH_NOTES, stamp
 from agnes.store import MIGRATIONS, Store
 from agnes.web import Browser
 from conftest import FakeLLM
@@ -295,6 +297,87 @@ def test_a_reply_cut_mid_sentence_is_finished_before_it_is_stored(cfg, store):
 
     assert "".join(e["text"] for e in got if e["type"] == "delta") == "The downside is the weather if you're not used to it."
     assert store.messages(got[0]["conversation_id"])[-1]["content"] == "The downside is the weather if you're not used to it."
+
+
+def test_a_reply_that_ran_into_the_length_limit_is_stored_as_far_as_it_got_and_the_client_is_told(cfg, store, caplog):
+    llm = FakeLLM(["First, ", "ask if they can", Finish("length")])
+    llm.spec = dataclasses.replace(llm.spec, continue_cut_replies=True, params={"max_tokens": 1024})
+    api = make(cfg, store, llm)
+
+    with caplog.at_level(logging.WARNING, logger="agnes"):
+        got = events(api.post("/v1/chat", json={"message": "what should I ask the agent?"}))
+
+    assert [e["type"] for e in got] == ["start", "delta", "delta", "limit", "done"]
+    assert store.messages(got[0]["conversation_id"])[-1]["content"] == "First, ask if they can"
+    assert len(llm.calls) == 1
+    assert "cut off at max_tokens = 1024" in caplog.text
+
+
+def test_an_incognito_reply_that_ran_into_the_length_limit_says_so_too(cfg, store):
+    api = make(cfg, store, FakeLLM(["and so on and", Finish("length")]))
+    got = events(api.post("/v1/chat/incognito", json={"message": "tell me everything"}))
+    assert [e["type"] for e in got] == ["start", "delta", "limit", "done"]
+    assert stored(store) == {"conversations": 0, "messages": 0, "facts": 0}
+
+
+# --- thinking first, and how long she goes on ---------------------------------------
+
+
+def can_think(*replies) -> FakeLLM:
+    llm = FakeLLM(*replies)
+    llm.spec = dataclasses.replace(llm.spec, thinking={"reasoning_effort": "medium"})
+    return llm
+
+
+@pytest.mark.parametrize("path", ["/v1/chat", "/v1/chat/incognito"])
+def test_asked_to_think_first_she_does_and_the_client_hears_that_she_is(cfg, store, path):
+    llm = can_think([Thinking(), "You make it ", "by twenty minutes."], "Yes.")
+    api = make(cfg, store, llm)
+
+    got = events(api.post(path, json={"message": "do I make the train?", "think": True}))
+    assert [e["type"] for e in got] == ["start", "activity", "delta", "delta", "done"]
+    assert got[1] == {"type": "activity", "kind": "thinking"}
+    assert llm.overrides == [{"reasoning_effort": "medium"}]
+
+    events(api.post(path, json={"message": "sure?"}))
+    assert llm.overrides[1] == {}  # it is asked for message by message
+
+
+def test_status_says_whether_her_model_can_think_first(cfg, store):
+    assert make(cfg, store).get("/v1/status").json()["thinking"] is False
+    assert make(cfg, store, can_think()).get("/v1/status").json()["thinking"] is True
+
+
+@pytest.mark.parametrize("path", ["/v1/chat", "/v1/chat/incognito"])
+def test_the_reply_length_asked_for_is_passed_on_to_her(cfg, store, path):
+    llm = FakeLLM()
+    api = make(cfg, store, llm)
+    for length in ("short", "medium", "long"):
+        events(api.post(path, json={"message": "explain rent deposits", "length": length}))
+
+    told = [call[0]["content"] for call in llm.calls]
+    assert told[0].endswith(LENGTH_NOTES["short"])
+    assert told[1].endswith(LENGTH_NOTES["medium"])
+    assert "How long to make your reply" not in told[2]
+
+
+def test_without_a_length_from_the_client_the_one_in_the_settings_file_is_used(cfg, store):
+    llm = FakeLLM()
+    api = make(dataclasses.replace(cfg, replies=RepliesConfig(length="short")), store, llm)
+
+    events(api.post("/v1/chat", json={"message": "explain rent deposits"}))
+    events(api.post("/v1/chat", json={"message": "in full, please", "length": "long"}))
+
+    assert llm.calls[0][0]["content"].endswith(LENGTH_NOTES["short"])
+    assert "How long to make your reply" not in llm.calls[1][0]["content"]
+    assert api.get("/v1/status").json()["length"] == "short"
+
+
+def test_a_reply_length_that_does_not_exist_is_rejected(cfg, store):
+    api = make(cfg, store)
+    assert api.post("/v1/chat", json={"message": "hi", "length": "tiny"}).status_code == 422
+    assert api.post("/v1/chat/incognito", json={"message": "hi", "length": "tiny"}).status_code == 422
+    assert stored(store) == {"conversations": 0, "messages": 0, "facts": 0}
 
 
 def test_while_asleep_chat_is_refused_with_the_reason_and_nothing_is_stored(cfg, store):

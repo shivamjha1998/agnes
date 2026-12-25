@@ -25,14 +25,30 @@ continue_cut_replies = true
 # Sent with every request. Model-specific quirks belong here, not in code.
 [models.chat.params]
 temperature = 0.7
-max_tokens = 1024
+# The most one reply may run to. A reply that reaches it stops in the middle of a
+# sentence, so this stays well above anything she normally writes: a long, detailed
+# answer is about 1,000 tokens (roughly 3,500 characters).
+max_tokens = 4096
 reasoning_effort = "none" # this model thinks for 10-20 s before answering unless told not to
+
+# Sent as well when you ask her to think a reply through first. She is slower to
+# start and makes fewer slips. Remove this section if a model has no such mode.
+[models.chat.thinking]
+reasoning_effort = "medium"
 
 # The model that reads conversations and pulls out facts about you. Anything not
 # set here is inherited from chat, so by default it's the same model, run colder.
 [models.memory.params]
 temperature = 0
 max_tokens = 500
+
+# --- How long her replies are ------------------------------------------------------
+# "short" is a sentence or three, "medium" about a hundred words, "long" whatever she
+# thinks the subject needs. The page and the terminal can ask for another length; this
+# is what she uses when they don't.
+
+[replies]
+length = "medium"
 
 # --- Sharing the machine --------------------------------------------------------
 # Agnes's model is loaded only while the other model server is not being used.
